@@ -43,7 +43,7 @@ def apply_rotary_emb(
     Expected shapes:
     xq: (Batch, SeqLen, NumHeads, HeadDim)
     xk: (Batch, SeqLen, NumKVHeads, HeadDim)
-    freqs_cis: (SeqLen, HeadDim // 2)
+    freqs_cis: (SeqLen, HeadDim // 2) or (Batch, SeqLen, HeadDim // 2)
     """
     # Reshape xq and xk to treat adjacent elements as complex number pairs
     # shape: (B, SeqLen, NumHeads, HeadDim // 2, 2)
@@ -55,8 +55,13 @@ def apply_rotary_emb(
     xq_complex = torch.view_as_complex(xq_)
     xk_complex = torch.view_as_complex(xk_)
     
-    # Reshape freqs_cis for broadcasting: (1, SeqLen, 1, HeadDim // 2)
-    freqs_cis = freqs_cis.view(1, freqs_cis.shape[0], 1, freqs_cis.shape[1])
+    # Reshape freqs_cis for broadcasting against (B, SeqLen, NumHeads, HeadDim // 2)
+    if freqs_cis.ndim == 2:
+        freqs_cis = freqs_cis.view(1, freqs_cis.shape[0], 1, freqs_cis.shape[1])
+    elif freqs_cis.ndim == 3:
+        freqs_cis = freqs_cis.unsqueeze(2)
+    else:
+        raise ValueError(f"Expected freqs_cis to be 2D or 3D, got shape {tuple(freqs_cis.shape)}")
     
     # Multiply complex numbers (this performs the rotation)
     xq_out = torch.view_as_real(xq_complex * freqs_cis).flatten(3)

@@ -12,15 +12,16 @@ def init_kv_cache(model: EmsyAIModel, batch_size: int, device: torch.device):
     cache = []
     head_dim = model.dim // (model.layers[0].attention.n_heads)
     n_kv_heads = model.layers[0].attention.n_kv_heads
+    model_dtype = next(model.parameters()).dtype
     
     for _ in range(model.n_layers):
         k_cache = torch.zeros(
             batch_size, model.max_seq_len, n_kv_heads, head_dim, 
-            device=device, dtype=torch.float32
+            device=device, dtype=model_dtype
         )
         v_cache = torch.zeros(
             batch_size, model.max_seq_len, n_kv_heads, head_dim, 
-            device=device, dtype=torch.float32
+            device=device, dtype=model_dtype
         )
         cache.append((k_cache, v_cache))
     return cache
@@ -35,7 +36,8 @@ def generate(
     top_k: int = 40,
     top_p: float = 0.9,
     repetition_penalty: float = 1.2,
-    device: str = "cpu"
+    device: str = "cpu",
+    allowed_special: set = None,
 ) -> str:
     """
     Autoregressive text generation using KV Cache and Repetition Penalty.
@@ -44,7 +46,7 @@ def generate(
     model.to(device)
     
     # 1. Encode prompt
-    input_ids = tokenizer.encode(prompt)
+    input_ids = tokenizer.encode(prompt, allowed_special=allowed_special)
     seen_tokens = input_ids.copy()
     tokens = torch.tensor([input_ids], dtype=torch.long, device=device)
     

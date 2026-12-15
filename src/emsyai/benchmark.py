@@ -59,7 +59,8 @@ def execute_code(code_str: str, timeout: int = 3) -> bool:
 def run_benchmark():
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", type=str, default="checkpoints_v4/model_step_15000.pt")
-    parser.add_argument("--tokenizer", type=str, default="dataset/tokenizer_v2.json")
+    parser.add_argument("--tokenizer", type=str, default="dataset/tokenizer_v5.json")
+    parser.add_argument("--version", type=str, default="v4", choices=["v2", "v3", "v4", "v5"])
     args = parser.parse_args()
     
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -69,7 +70,7 @@ def run_benchmark():
         return
 
     print(f"Loading EmsyAI for Functional Benchmarking on {device}...")
-    model, tokenizer = load_model(args.checkpoint, args.tokenizer, device, version="v4")
+    model, tokenizer = load_model(args.checkpoint, args.tokenizer, device, version=args.version)
     
     valid_count = 0
     total = len(TEST_CASES)

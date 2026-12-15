@@ -9,7 +9,7 @@ This log tracks the progression of the EmsyAI V4 (196M Parameter) model over its
 - Peak VRAM Usage: ~8.0 GB
 - Peak Compute: ~130W / 1890 MHz
 
-> **Note:** Perplexity is calculated as `exp(Loss)`. A perfectly random model starts near ~18,000. A highly capable code model typically finishes between 5 and 15. True Tok/sec is calculated by multiplying the logged `Tok/sec` by 10 to compensate for the 10-step print logic.
+> **Note:** From Step 1 to Step 8000, the Perplexity column is `exp(Loss)` computed from the logged training loss. From Step 8500 onward, it records the 20-batch `evaluate_perplexity()` output printed at checkpoints (sampled +1M tokens ahead in `train_v4.bin`), which is why it no longer equals `exp(Loss)` exactly. True Tok/sec is calculated by multiplying the logged `Tok/sec` by 10 to compensate for `train_v4.py`'s 10-step print interval dividing 1 step's tokens by 10 steps' elapsed time.
 
 | Step | Loss | Perplexity | Learning Rate | True Tok/sec | Total Tokens Seen |
 | :--- | :--- | :--- | :--- | :--- | :--- |

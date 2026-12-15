@@ -68,7 +68,7 @@ def main():
     # The dataset was built using data/download_v3.py
     # Data Loader
     from emsyai.config import V3_CONFIG
-    train_loader, val_loader = get_dataloaders(bin_path, seq_len=V3_CONFIG.seq_len, batch_size=micro_batch_size)
+    train_loader, val_loader = get_dataloaders(bin_path, seq_len=V3_CONFIG.max_seq_len, batch_size=micro_batch_size)
     train_iter = iter(train_loader)
     
     tokenizer = BPETokenizer()
@@ -157,7 +157,7 @@ def main():
             dt = t1 - t0
             t0 = t1
             # Tokens per second calculation
-            tokens_processed = micro_batch_size * V3_CONFIG.seq_len * gradient_accumulation_steps
+            tokens_processed = micro_batch_size * V3_CONFIG.max_seq_len * gradient_accumulation_steps
             tok_sec = tokens_processed / dt
             
             if "cuda" in device:

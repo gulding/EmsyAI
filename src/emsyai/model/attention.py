@@ -38,7 +38,7 @@ class GroupedQueryAttention(nn.Module):
     a larger number of Q heads (e.g., 8). This saves ~50% of KV Cache memory while 
     maintaining almost the exact same reasoning quality as MHA.
     """
-    def __init__(self, dim: int, n_heads: int, n_kv_heads: int, max_seq_len: int = 512):
+    def __init__(self, dim: int, n_heads: int, n_kv_heads: int, max_seq_len: int = 512, qk_norm: bool = False, rms_norm_eps: float = 1e-6):
         super().__init__()
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
@@ -51,6 +51,14 @@ class GroupedQueryAttention(nn.Module):
         self.wv = nn.Linear(dim, n_kv_heads * self.head_dim, bias=False)
         # Output projection
         self.wo = nn.Linear(n_heads * self.head_dim, dim, bias=False)
+        
+        self.qk_norm = qk_norm
+        if self.qk_norm:
+            from emsyai.model.normalization import RMSNorm
+            # Normalize queries and keys PER HEAD to prevent logit explosion at scale.
+            # This ensures no single head can dominate the variance of the other heads.
+            self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         
         # Scaling factor for Q*K dot product
         # Why scale by sqrt(d_k)? The dot product of two vectors of size d_k has a variance of d_k.
@@ -69,11 +77,15 @@ class GroupedQueryAttention(nn.Module):
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         
         B, SeqLen, _ = x.shape
-        
-        # 1. Project input to Q, K, V
+        # 1. Project input to Q, K, V and split heads
         xq = self.wq(x).view(B, SeqLen, self.n_heads, self.head_dim)
         xk = self.wk(x).view(B, SeqLen, self.n_kv_heads, self.head_dim)
         xv = self.wv(x).view(B, SeqLen, self.n_kv_heads, self.head_dim)
+        
+        # 1.5 Apply QK-Norm per head (RMSNorm normalizes the last dimension, which is head_dim)
+        if getattr(self, 'qk_norm', False):
+            xq = self.q_norm(xq)
+            xk = self.k_norm(xk)
         
         # 2. Apply Rotary Positional Embeddings
         xq, xk = apply_rotary_emb(xq, xk, freqs_cis=freqs_cis)

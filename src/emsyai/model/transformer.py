@@ -25,12 +25,13 @@ class TransformerBlock(nn.Module):
     However, researchers found that applying normalization BEFORE the transformation (Pre-Norm)
     significantly improves training stability, as the residual pathway remains completely unmodified.
     """
-    def __init__(self, dim: int, n_heads: int, n_kv_heads: int, hidden_dim: int, max_seq_len: int = 512):
+    def __init__(self, dim: int, n_heads: int, n_kv_heads: int, hidden_dim: int, max_seq_len: int = 512, dropout: float = 0.0, rms_norm_eps: float = 1e-6, qk_norm: bool = False):
         super().__init__()
-        self.attention_norm = RMSNorm(dim)
-        self.attention = GroupedQueryAttention(dim, n_heads, n_kv_heads, max_seq_len)
-        self.ffn_norm = RMSNorm(dim)
+        self.attention_norm = RMSNorm(dim, eps=rms_norm_eps)
+        self.attention = GroupedQueryAttention(dim, n_heads, n_kv_heads, max_seq_len, qk_norm=qk_norm, rms_norm_eps=rms_norm_eps)
+        self.ffn_norm = RMSNorm(dim, eps=rms_norm_eps)
         self.feed_forward = SwiGLUFeedForward(dim, hidden_dim)
+        self.dropout = nn.Dropout(dropout)
 
     def forward(
         self, 
@@ -43,12 +44,12 @@ class TransformerBlock(nn.Module):
         # 1. Attention Block
         norm_x = self.attention_norm(x)
         attn_out, kv_states = self.attention(norm_x, start_pos, freqs_cis, mask, kv_cache)
-        x = x + attn_out
+        x = x + self.dropout(attn_out)
         
         # 2. Feed Forward Block
         norm_x = self.ffn_norm(x)
         ffn_out = self.feed_forward(norm_x)
-        x = x + ffn_out
+        x = x + self.dropout(ffn_out)
         
         return x, kv_states
 
@@ -65,7 +66,10 @@ class EmsyAIModel(nn.Module):
         n_kv_heads: int = 2, 
         hidden_dim: int = 2560,
         max_seq_len: int = 4096,
-        rope_theta: float = 50000.0
+        rope_theta: float = 50000.0,
+        dropout: float = 0.0,
+        rms_norm_eps: float = 1e-6,
+        qk_norm: bool = False
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -78,12 +82,12 @@ class EmsyAIModel(nn.Module):
         
         # Transformer Blocks
         self.layers = nn.ModuleList([
-            TransformerBlock(dim, n_heads, n_kv_heads, hidden_dim, max_seq_len)
+            TransformerBlock(dim, n_heads, n_kv_heads, hidden_dim, max_seq_len, dropout, rms_norm_eps, qk_norm)
             for _ in range(n_layers)
         ])
         
         # Final Normalization
-        self.norm = RMSNorm(dim)
+        self.norm = RMSNorm(dim, eps=rms_norm_eps)
         
         # Output Head (Logits)
         self.output = nn.Linear(dim, vocab_size, bias=False)
@@ -98,7 +102,7 @@ class EmsyAIModel(nn.Module):
         self.output.weight = self.tok_embeddings.weight
         
         # Precompute RoPE frequencies
-        self.freqs_cis = precompute_freqs_cis(dim // n_heads, max_seq_len * 2, theta=rope_theta)
+        self.register_buffer("freqs_cis", precompute_freqs_cis(dim // n_heads, max_seq_len * 2, theta=rope_theta), persistent=False)
 
         # Apply NanoGPT initialization
         self.apply(self._init_weights)
@@ -121,27 +125,35 @@ class EmsyAIModel(nn.Module):
         self, 
         tokens: torch.Tensor, 
         start_pos: int = 0,
-        kv_caches: Optional[list] = None
+        kv_caches: Optional[list] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         B, SeqLen = tokens.shape
         
         # Token Embedding
         h = self.tok_embeddings(tokens)
         
-        # Slice the precomputed RoPE frequencies for the current sequence
-        freqs_cis = self.freqs_cis[start_pos : start_pos + SeqLen].to(h.device)
+        # Slice or gather precomputed RoPE frequencies for the current sequence.
+        # Passing position_ids (B, SeqLen) enables per-document RoPE position resets during packing.
+        if position_ids is not None:
+            freqs_cis = self.freqs_cis[position_ids]
+        else:
+            freqs_cis = self.freqs_cis[start_pos : start_pos + SeqLen]
         
         # Causal Mask Generation
-        # For training (start_pos == 0), we can just leave mask=None.
-        # scaled_dot_product_attention will automatically use its highly optimized 
-        # FlashAttention-2 causal kernel if we pass mask=None and is_causal=True.
-        mask = None
-        if SeqLen > 1 and start_pos > 0:
+        # If attention_mask is passed, use it directly (e.g. Document-Aware Packing)
+        if attention_mask is not None:
+            mask = attention_mask
+        elif SeqLen > 1 and start_pos > 0:
             # We only need a custom mask if we are doing chunked generation with a KV cache
             mask = torch.full((SeqLen, SeqLen), float("-inf"), device=h.device)
             mask = torch.triu(mask, diagonal=1)
             mask = torch.hstack([torch.zeros((SeqLen, start_pos), device=h.device), mask])
             mask = mask.view(1, 1, SeqLen, SeqLen + start_pos)
+        else:
+            # For standard causal training, mask=None triggers FlashAttention causal kernel
+            mask = None
 
         # Forward pass through all Transformer layers
         new_kv_caches = []

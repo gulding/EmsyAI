@@ -1,113 +1,338 @@
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import torch
 import torch.nn.functional as F
-from emsyai.model.transformer import EmsyAIModel
+from gguf import GGUFReader
+
+from emsyai.config import V5_CONFIG
+from emsyai.model.embedding import apply_rotary_emb, precompute_freqs_cis
 from emsyai.model.generate import init_kv_cache
+from emsyai.model.normalization import RMSNorm
+from emsyai.model.packing import build_document_packing_tensors
+from emsyai.model.transformer import EmsyAIModel
+from emsyai.tokenizer import BPETokenizer
+
+
+def verify_tokenizer_roundtrip():
+    print("--- 1. Verifying V5 Tokenizer Roundtrip & Special Isolation ---")
+    tok_path = os.path.join("dataset", "tokenizer_v5.json")
+    assert os.path.exists(tok_path), f"Missing {tok_path}. Run scripts/train_tokenizer_v5.py first."
+    tokenizer = BPETokenizer()
+    tokenizer.load(tok_path)
+    assert tokenizer.vocab_size == V5_CONFIG.vocab_size, f"Expected vocab {V5_CONFIG.vocab_size}, got {tokenizer.vocab_size}"
+
+    test_cases = [
+        ("def calculate_fibonacci(n: int) -> int:\n    return n if n < 2 else calculate_fibonacci(n-1) + calculate_fibonacci(n-2)\n", None),
+        ("Hello, World! Numbers: 1234567890", None),
+        ("\n\t  Whitespace   and    indentation\n", None),
+        ("<|bos|> Think carefully <think>2 + 2 = 4</think> Answer: 4<|eos|>", set(tokenizer.special_tokens.keys())),
+        ("Café naïve résumé — ∑ xᵢ² 🚀", None),
+    ]
+
+    for text, allowed in test_cases:
+        ids = tokenizer.encode(text, allowed_special=allowed)
+        decoded = tokenizer.decode(ids)
+        assert decoded == text, f"Roundtrip failed!\nOriginal: {text!r}\nDecoded:  {decoded!r}"
+
+    # Ensure raw encoding NEVER emits special token IDs for literal "<|eos|>" or "<think>"
+    raw_text = "Markdown doc mentioning <|eos|> and <think> tags literally."
+    raw_ids = tokenizer.encode(raw_text, allowed_special=None)
+    assert tokenizer.eos_token_id not in raw_ids, "Raw text leaked eos_token_id!"
+    assert tokenizer.special_tokens["<think>"] not in raw_ids, "Raw text leaked <think>!"
+    assert tokenizer.decode(raw_ids) == raw_text
+
+    # Batch encoding must match single encoding exactly
+    batch_texts = [t for t, a in test_cases if a is None]
+    batch_ids = tokenizer.encode_batch(batch_texts, allowed_special=None)
+    for t, b_ids in zip(batch_texts, batch_ids):
+        assert b_ids == tokenizer.encode(t, allowed_special=None)
+
+    print(f"[OK] Tokenizer roundtrip, batch encode, and special isolation passed ({tokenizer.backend}, vocab={tokenizer.vocab_size}).")
+
 
 def verify_kv_cache():
-    print("--- Verifying KV Cache ---")
-    model = EmsyAIModel(vocab_size=100, dim=64, n_layers=1, n_heads=4, n_kv_heads=2, hidden_dim=128, max_seq_len=64)
-    model.eval()
-    
-    # Initialize cache
-    kv_caches = init_kv_cache(model, batch_size=1, device=torch.device('cpu'))
-    
-    # Prefill 5 tokens
-    tokens = torch.randint(0, 100, (1, 5))
-    _, _ = model(tokens, start_pos=0, kv_caches=kv_caches)
-    
-    # Check cache shape for the single layer
-    k_cache, v_cache = kv_caches[0]
-    print(f"Initial Cache allocation shape (max_seq_len): {k_cache.shape}")
-    
-    start_pos = 5
-    for i in range(10):
-        # Generate 1 token at a time
-        token = torch.randint(0, 100, (1, 1))
-        _, _ = model(token, start_pos=start_pos, kv_caches=kv_caches)
-        start_pos += 1
-        
-        # During the forward pass, we slice: cache_k[:B, : start_pos]
-        # Let's print what the effective cached sequence length is
-        print(f"Generated token {i+1} -> Effective KV Cache sequence length: {start_pos}")
+    print("\n--- 2. Verifying KV Cache Numerical Equivalence (Standard + QK-Norm) ---")
+    torch.manual_seed(0)
+    for qk_norm in (False, True):
+        model = EmsyAIModel(
+            vocab_size=128,
+            dim=64,
+            n_layers=2,
+            n_heads=4,
+            n_kv_heads=2,
+            hidden_dim=128,
+            max_seq_len=64,
+            rope_theta=500000.0,
+            dropout=0.0,
+            rms_norm_eps=1e-6,
+            qk_norm=qk_norm,
+        )
+        model.eval()
+
+        full_tokens = torch.randint(0, 128, (1, 15))
+        with torch.no_grad():
+            full_logits, _ = model(full_tokens)
+
+            kv_caches = init_kv_cache(model, batch_size=1, device=torch.device("cpu"))
+            prefill_logits, _ = model(full_tokens[:, :5], start_pos=0, kv_caches=kv_caches)
+            max_prefill_diff = (prefill_logits - full_logits[:, :5]).abs().max().item()
+            assert max_prefill_diff < 1e-5, f"Prefill mismatch (qk_norm={qk_norm}): {max_prefill_diff}"
+
+            step_diffs = []
+            for pos in range(5, 15):
+                step_logits, _ = model(full_tokens[:, pos : pos + 1], start_pos=pos, kv_caches=kv_caches)
+                diff = (step_logits[:, 0] - full_logits[:, pos]).abs().max().item()
+                step_diffs.append(diff)
+
+        max_decode_diff = max(step_diffs)
+        assert max_decode_diff < 1e-4, f"KV cache decode mismatch (qk_norm={qk_norm}): {max_decode_diff}"
+        print(
+            f"[OK] KV Cache exact match (qk_norm={qk_norm}): "
+            f"prefill_max_diff={max_prefill_diff:.2e}, decode_max_diff={max_decode_diff:.2e}"
+        )
+
 
 def verify_causal_mask():
-    print("\n--- Verifying Causal Mask (Functional Test) ---")
-    model = EmsyAIModel(vocab_size=100, dim=64, n_layers=1, n_heads=1, n_kv_heads=1, hidden_dim=128, max_seq_len=64)
+    print("\n--- 3. Verifying Standard Causal Mask ---")
+    torch.manual_seed(1)
+    model = EmsyAIModel(
+        vocab_size=100, dim=64, n_layers=2, n_heads=4, n_kv_heads=2, hidden_dim=128, max_seq_len=64, qk_norm=True
+    )
     model.eval()
-    
-    # We test causality functionally: changing future tokens must NOT change past predictions.
+
     tokens_base = torch.tensor([[10, 20, 30, 40]])
-    tokens_modified = torch.tensor([[10, 20, 30, 99]]) # Changed the last token
-    
+    tokens_modified = torch.tensor([[10, 20, 30, 99]])
     with torch.no_grad():
         logits_base, _ = model(tokens_base)
         logits_modified, _ = model(tokens_modified)
-        
-    # The prediction at position 2 (which predicts the token after '30') 
-    # should be mathematically identical in both runs, because it cannot "look ahead" at token 99.
-    diff = torch.abs(logits_base[0, 2] - logits_modified[0, 2]).max().item()
-    
-    print(f"Max logit difference at position 2 (after altering position 3): {diff:.8f}")
-    if diff == 0.0:
-        print("[OK] Causality Verified! Future tokens do not leak into the past.")
-    else:
-        print("[FAIL] CAUSALITY LEAK DETECTED!")
+
+    diff = (logits_base[0, :3] - logits_modified[0, :3]).abs().max().item()
+    assert diff < 1e-6, f"Causality leak detected: diff={diff}"
+    print(f"[OK] Causality verified (max_diff={diff:.2e}).")
+
+
+def verify_document_aware_packing():
+    print("\n--- 4. Verifying Document-Aware Packing (Mask + RoPE Reset + EOS Target Masking) ---")
+    torch.manual_seed(2)
+    eos_id = 2
+    model = EmsyAIModel(
+        vocab_size=128,
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        hidden_dim=128,
+        max_seq_len=64,
+        rope_theta=500000.0,
+        dropout=0.0,
+        qk_norm=True,
+    )
+    model.eval()
+
+    doc_b = [41, 42, 43, 44, 45]
+    # Sequence 1: 4-token Doc A + EOS + Doc B
+    seq1 = torch.tensor([[10, 11, 12, 13, eos_id] + doc_b])
+    y1 = torch.tensor([[11, 12, 13, eos_id, 41, 42, 43, 44, 45, eos_id]])
+
+    # Sequence 2: completely different 7-token Doc A' + EOS + identical Doc B
+    seq2 = torch.tensor([[90, 91, 92, 93, 94, 95, 96, eos_id] + doc_b])
+    y2 = torch.tensor([[91, 92, 93, 94, 95, 96, eos_id, 41, 42, 43, 44, 45, eos_id]])
+
+    # Standalone Doc B starting at position 0 with no prior document
+    seq_standalone = torch.tensor([doc_b])
+
+    mask1, pos1, tgt1 = build_document_packing_tensors(seq1, y1, eos_id=eos_id, dtype=torch.float32, doc_aware=True)
+    mask2, pos2, tgt2 = build_document_packing_tensors(seq2, y2, eos_id=eos_id, dtype=torch.float32, doc_aware=True)
+
+    # Check EOS target masking:
+    # - Token right before EOS (index 3) MUST still predict EOS (not -100)
+    # - EOS token itself (index 4) MUST have target -100 (no cross-doc loss leak)
+    assert tgt1[0, 3].item() == eos_id, "Model must still learn to predict <|eos|> at end of doc!"
+    assert tgt1[0, 4].item() == -100, "Cross-document loss leak: target at <|eos|> must be -100!"
+    assert tgt2[0, 7].item() == -100, "Cross-document loss leak in seq2!"
+
+    # Check RoPE position reset:
+    assert pos1[0].tolist() == [0, 1, 2, 3, 4, 0, 1, 2, 3, 4], f"Unexpected pos1: {pos1[0].tolist()}"
+    assert pos2[0].tolist() == [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4], f"Unexpected pos2: {pos2[0].tolist()}"
+
+    with torch.no_grad():
+        logits1, _ = model(seq1, attention_mask=mask1, position_ids=pos1)
+        logits2, _ = model(seq2, attention_mask=mask2, position_ids=pos2)
+        logits_standalone, _ = model(seq_standalone)
+
+    doc_b_logits1 = logits1[0, 5:]
+    doc_b_logits2 = logits2[0, 8:]
+    doc_b_standalone = logits_standalone[0]
+
+    diff_1_vs_standalone = (doc_b_logits1 - doc_b_standalone).abs().max().item()
+    diff_2_vs_standalone = (doc_b_logits2 - doc_b_standalone).abs().max().item()
+    diff_1_vs_2 = (doc_b_logits1 - doc_b_logits2).abs().max().item()
+
+    assert diff_1_vs_standalone < 1e-5, f"Doc B shifted by Doc A1: {diff_1_vs_standalone}"
+    assert diff_2_vs_standalone < 1e-5, f"Doc B shifted by Doc A2: {diff_2_vs_standalone}"
+    assert diff_1_vs_2 < 1e-5, f"Doc B differs between packings: {diff_1_vs_2}"
+
+    print(
+        f"[OK] Document-aware packing exact invariance verified "
+        f"(packed_vs_standalone_diff={max(diff_1_vs_standalone, diff_2_vs_standalone):.2e})."
+    )
+
+
+def verify_neox_rope_equivalence():
+    print("\n--- 5. Verifying GGUF Qwen3 Interleaved -> NEOX RoPE Permutation ---")
+    from scripts.export_gguf import permute_interleaved_to_neox_linear, permute_interleaved_to_neox_norm
+
+    torch.manual_seed(3)
+    B, T, dim, n_heads, n_kv_heads = 2, 11, 64, 4, 2
+    head_dim = dim // n_heads
+    x = torch.randn(B, T, dim)
+
+    wq = torch.randn(n_heads * head_dim, dim)
+    wk = torch.randn(n_kv_heads * head_dim, dim)
+    q_norm = RMSNorm(head_dim, eps=1e-6)
+    k_norm = RMSNorm(head_dim, eps=1e-6)
+    with torch.no_grad():
+        q_norm.weight.copy_(torch.randn(head_dim).abs() + 0.5)
+        k_norm.weight.copy_(torch.randn(head_dim).abs() + 0.5)
+
+    # Path A: EmsyAI PyTorch (interleaved RoPE)
+    freqs_cis = precompute_freqs_cis(head_dim, T, theta=500000.0)
+    xq = q_norm(F.linear(x, wq).view(B, T, n_heads, head_dim))
+    xk = k_norm(F.linear(x, wk).view(B, T, n_kv_heads, head_dim))
+    xq_rot, xk_rot = apply_rotary_emb(xq, xk, freqs_cis)
+    xk_rep = xk_rot.repeat_interleave(n_heads // n_kv_heads, dim=2)
+    scores_interleaved = torch.einsum("bthd,bshd->bhts", xq_rot, xk_rep)
+
+    # Path B: llama.cpp Qwen3 (NEOX half-split RoPE on permuted weights)
+    wq_neox = permute_interleaved_to_neox_linear(wq, n_heads)
+    wk_neox = permute_interleaved_to_neox_linear(wk, n_kv_heads)
+    qn_neox = RMSNorm(head_dim, eps=1e-6)
+    kn_neox = RMSNorm(head_dim, eps=1e-6)
+    with torch.no_grad():
+        qn_neox.weight.copy_(permute_interleaved_to_neox_norm(q_norm.weight))
+        kn_neox.weight.copy_(permute_interleaved_to_neox_norm(k_norm.weight))
+
+    def apply_neox_rope(t, theta=500000.0):
+        # t: (B, T, H, D)
+        half = head_dim // 2
+        freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        angles = torch.outer(torch.arange(T).float(), freqs).view(1, T, 1, half)
+        cos, sin = torch.cos(angles), torch.sin(angles)
+        t1, t2 = t[..., :half], t[..., half:]
+        return torch.cat([t1 * cos - t2 * sin, t1 * sin + t2 * cos], dim=-1)
+
+    xq_n = apply_neox_rope(qn_neox(F.linear(x, wq_neox).view(B, T, n_heads, head_dim)))
+    xk_n = apply_neox_rope(kn_neox(F.linear(x, wk_neox).view(B, T, n_kv_heads, head_dim)))
+    xk_n_rep = xk_n.repeat_interleave(n_heads // n_kv_heads, dim=2)
+    scores_neox = torch.einsum("bthd,bshd->bhts", xq_n, xk_n_rep)
+
+    max_diff = (scores_interleaved - scores_neox).abs().max().item()
+    assert max_diff < 1e-5, f"NEOX RoPE permutation mismatch: {max_diff}"
+    print(f"[OK] Interleaved vs NEOX Qwen3 attention score equivalence verified (max_diff={max_diff:.2e}).")
+
+
+def verify_gguf_v5_export():
+    print("\n--- 6. Verifying GGUF V5 (Qwen3 + GPT2 BPE + RoPE 500k) Export Metadata ---")
+    from scripts.export_gguf import export_to_gguf
+
+    tok_path = os.path.join("dataset", "tokenizer_v5.json")
+    assert os.path.exists(tok_path)
+
+    # Build minimal synthetic state dict matching V5 shapes without allocating 213M floats on disk unnecessarily:
+    # We'll instantiate V5_CONFIG on CPU, export in f16 to temp file, and verify all GGUF metadata & tensor names.
+    model = EmsyAIModel(**V5_CONFIG.__dict__)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_gguf = os.path.join(tmpdir, "test_v5.gguf")
+        export_to_gguf(model.state_dict(), tok_path, out_gguf, version="v5", outtype="f16")
+
+        reader = GGUFReader(out_gguf)
+        fields = {}
+        for k, field in reader.fields.items():
+            parts = field.parts
+            data = field.data
+            if len(data) == 1:
+                val = parts[data[0]]
+                if val.dtype == "uint8":
+                    fields[k] = bytes(val).decode("utf-8")
+                else:
+                    fields[k] = val.tolist()[0]
+            else:
+                fields[k] = len(data)
+
+        assert fields["general.architecture"] == "qwen3", f"Wrong arch: {fields['general.architecture']}"
+        assert abs(float(fields["qwen3.rope.freq_base"]) - 500000.0) < 1e-3
+        assert int(fields["qwen3.context_length"]) == 4096
+        assert int(fields["qwen3.attention.head_count"]) == 16
+        assert int(fields["qwen3.attention.head_count_kv"]) == 4
+        assert int(fields["qwen3.attention.key_length"]) == 64
+        assert int(fields["qwen3.attention.value_length"]) == 64
+        assert fields["tokenizer.ggml.model"] == "gpt2"
+        assert fields["tokenizer.ggml.pre"] == "qwen2"
+        assert fields["tokenizer.ggml.tokens"] == 32000
+        assert fields["tokenizer.ggml.merges"] == 31738
+
+        tensor_names = {t.name for t in reader.tensors}
+        assert "blk.0.attn_q_norm.weight" in tensor_names
+        assert "blk.15.attn_k_norm.weight" in tensor_names
+        assert "token_embd.weight" in tensor_names
+        print(f"[OK] GGUF V5 export verified: arch=qwen3, rope_freq_base=500000, gpt2/qwen2 BPE (31,738 merges), {len(tensor_names)} tensors.")
+        # Release Windows mmap handle held by GGUFReader before tempdir cleanup
+        import gc
+        if hasattr(reader, "data") and hasattr(reader.data, "_mmap") and reader.data._mmap is not None:
+            reader.data._mmap.close()
+        del reader
+        gc.collect()
+
 
 def verify_overfit():
-    print("\n--- Overfitting Sanity Test (Gradient Check) ---")
-    vocab_size = 1000
+    print("\n--- 7. Overfitting Sanity Test (Gradient & QK-Norm Check) ---")
+    torch.manual_seed(4)
+    vocab_size = 256
     model = EmsyAIModel(
-        vocab_size=vocab_size, dim=128, n_layers=2, n_heads=4, n_kv_heads=2, hidden_dim=384, max_seq_len=64
+        vocab_size=vocab_size,
+        dim=128,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        hidden_dim=384,
+        max_seq_len=64,
+        rope_theta=500000.0,
+        dropout=0.0,
+        qk_norm=True,
     )
     model.train()
-    
-    # Tiny batch: 1 sequence of 32 tokens
-    x = torch.randint(0, vocab_size, (1, 32))
-    
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    
-    print("Starting overfitting loop...")
+
+    x = torch.randint(3, vocab_size, (1, 32))
+    x[0, 15] = 2  # EOS boundary in the middle
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
+
+    final_loss = None
     for i in range(101):
-        logits, _ = model(x)
-        # Shift logits and labels for next-token prediction
-        shift_logits = logits[:, :-1, :].contiguous().view(-1, vocab_size)
-        shift_labels = x[:, 1:].contiguous().view(-1)
-        
-        loss = F.cross_entropy(shift_logits, shift_labels)
-        
+        inp, tgt_raw = x[:, :-1], x[:, 1:]
+        mask, pos_ids, tgt = build_document_packing_tensors(inp, tgt_raw, eos_id=2, dtype=torch.float32, doc_aware=True)
+        logits, _ = model(inp, attention_mask=mask, position_ids=pos_ids)
+        loss = F.cross_entropy(logits.view(-1, vocab_size), tgt.view(-1), ignore_index=-100)
         loss.backward()
         optimizer.step()
         optimizer.zero_grad()
-        
-        if i % 20 == 0:
-            print(f"Step {i}: loss={loss.item():.4f}")
+        final_loss = loss.item()
+        if i % 25 == 0:
+            print(f"  Step {i:3d}: loss={final_loss:.4f}")
 
-def verify_tokenizer_roundtrip():
-    print("\n--- Verifying Tokenizer Roundtrip ---")
-    from emsyai.tokenizer import BPETokenizer
-    tokenizer = BPETokenizer()
-    tokenizer.load("dataset/tokenizer_v2.json")
-    
-    test_cases = [
-        "def calculate_fibonacci(n):",
-        "Hello, World!",
-        "\n\t  Whitespace   and control chars\n",
-        "<|bos|> A sentence with <|eos|> special tokens embedded <|unk|>",
-        "An extremely obscure emoji byte sequence"
-    ]
-    
-    for text in test_cases:
-        ids = tokenizer.encode(text, allowed_special={"<|bos|>", "<|eos|>", "<|unk|>", "<|pad|>"})
-        decoded = tokenizer.decode(ids)
-        if text != decoded:
-            print(f"[FAIL] ROUNDTRIP FAILED!")
-            print(f"Original: {text!r}")
-            print(f"Decoded:  {decoded!r}")
-        else:
-            print(f"Roundtrip OK: {text!r}")
+    assert final_loss is not None and final_loss < 0.05, f"Model failed to overfit tiny batch: final_loss={final_loss}"
+    print(f"[OK] Overfit sanity test passed (final_loss={final_loss:.4f}).")
+
 
 if __name__ == "__main__":
     verify_tokenizer_roundtrip()
     verify_kv_cache()
     verify_causal_mask()
+    verify_document_aware_packing()
+    verify_neox_rope_equivalence()
+    verify_gguf_v5_export()
     verify_overfit()
+    print("\nALL VERIFICATION CHECKS PASSED.")

@@ -1,0 +1,3 @@
+gradio
+llama-cpp-python
+huggingface-hub

@@ -1,65 +1,130 @@
+import math
+from typing import Optional, Tuple
+
 import torch
 import torch.nn.functional as F
-import math
-from emsyai.model.transformer import EmsyAIModel
+
 from emsyai.model.generate import generate
+from emsyai.model.packing import build_document_packing_tensors
+from emsyai.model.transformer import EmsyAIModel
 from emsyai.tokenizer import BPETokenizer
 
+
 @torch.no_grad()
-def evaluate_perplexity(model: EmsyAIModel, val_loader, device: str, max_batches: int = 20) -> float:
+def evaluate_loss_and_perplexity(
+    model: EmsyAIModel,
+    val_loader,
+    device: str,
+    max_batches: int = 40,
+    eos_id: Optional[int] = None,
+    doc_aware: bool = False,
+    dtype: Optional[torch.dtype] = None,
+) -> Tuple[float, float, int]:
     """
-    Computes perplexity on the validation set.
-    
-    Why Perplexity?
-    Cross-entropy loss outputs a single number, e.g., 2.5. But what does 2.5 mean?
-    Perplexity is simply exp(Loss). If our loss is 2.5, exp(2.5) ≈ 12.18.
-    This means intuitively: "When guessing the next token, the model is as confused 
-    as if it were picking randomly from 12 equally likely options."
-    
-    A perfectly random model with an 8,000 vocab has a perplexity of 8,000.
-    A good code model will drop to a perplexity of ~5 to 15.
+    Computes exact token-weighted cross-entropy loss and perplexity on a validation iterator.
+    Supports mixed precision and V5 document-aware packing (with EOS target masking and
+    per-document RoPE position resets).
     """
+    was_training = model.training
     model.eval()
-    total_loss = 0.0
-    total_batches = 0
-    
+
+    if dtype is None:
+        dtype = (
+            torch.bfloat16
+            if ("cuda" in device and torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+            else torch.float32
+        )
+
+    total_nll = 0.0
+    total_valid_tokens = 0
+    causal_cache = None
+
     for i, (x, y) in enumerate(val_loader):
         if i >= max_batches:
             break
-            
-        x, y = x.to(device), y.to(device)
-        logits, _ = model(x)
-        
-        # Flatten logits and targets to compute loss
-        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1))
-        total_loss += loss.item()
-        total_batches += 1
-        
-    avg_loss = total_loss / total_batches if total_batches > 0 else 0.0
-    perplexity = math.exp(avg_loss)
-    
-    model.train() # Switch back to train mode
-    return perplexity
 
-def generate_sample(model: EmsyAIModel, tokenizer: BPETokenizer, device: str):
-    """
-    Generates a sample completion to see what the model is learning.
-    """
-    prompt = "def calculate_fibonacci(n):\n"
-    print("\n" + "="*50)
-    print("Generating Sample Completion...")
-    print("="*50)
-    
+        x, y = x.to(device), y.to(device)
+        T = x.shape[1]
+
+        if eos_id is not None:
+            if doc_aware and (causal_cache is None or causal_cache.shape[-1] != T):
+                causal_cache = torch.tril(torch.ones((T, T), dtype=torch.bool, device=device)).unsqueeze(0)
+            attn_mask, pos_ids, targets = build_document_packing_tensors(
+                x, y, eos_id=eos_id, dtype=dtype, doc_aware=doc_aware, causal_mask=causal_cache
+            )
+        else:
+            attn_mask, pos_ids, targets = None, None, y
+
+        use_amp = "cuda" in device and dtype in (torch.bfloat16, torch.float16)
+        with torch.amp.autocast(device_type="cuda" if "cuda" in device else "cpu", dtype=dtype, enabled=use_amp):
+            logits, _ = model(x, attention_mask=attn_mask, position_ids=pos_ids)
+            loss_sum = F.cross_entropy(
+                logits.view(-1, logits.size(-1)).float(),
+                targets.view(-1),
+                ignore_index=-100,
+                reduction="sum",
+            )
+
+        valid = int((targets != -100).sum().item())
+        total_nll += float(loss_sum.item())
+        total_valid_tokens += valid
+
+    avg_loss = total_nll / max(total_valid_tokens, 1)
+    perplexity = math.exp(min(avg_loss, 50.0))
+
+    if was_training:
+        model.train()
+    return avg_loss, perplexity, total_valid_tokens
+
+
+@torch.no_grad()
+def evaluate_perplexity(
+    model: EmsyAIModel,
+    val_loader,
+    device: str,
+    max_batches: int = 20,
+    eos_id: Optional[int] = None,
+    doc_aware: bool = False,
+    dtype: Optional[torch.dtype] = None,
+) -> float:
+    """Backward-compatible wrapper returning validation perplexity."""
+    _, ppl, _ = evaluate_loss_and_perplexity(
+        model,
+        val_loader,
+        device=device,
+        max_batches=max_batches,
+        eos_id=eos_id,
+        doc_aware=doc_aware,
+        dtype=dtype,
+    )
+    return ppl
+
+
+def generate_sample(
+    model: EmsyAIModel,
+    tokenizer: BPETokenizer,
+    device: str,
+    prompt: str = "def calculate_fibonacci(n):\n",
+    max_new_tokens: int = 64,
+    temperature: float = 0.7,
+):
+    """Generates a sample completion to inspect qualitative model behavior."""
+    was_training = model.training
+    print("\n" + "=" * 60)
+    print(f"Sample completion for prompt: {prompt!r}")
+    print("=" * 60)
     try:
         output = generate(
             model=model,
             tokenizer=tokenizer,
             prompt=prompt,
-            max_new_tokens=50,
-            temperature=0.8,
-            device=device
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            device=device,
         )
         print(output)
     except Exception as e:
         print(f"Generation failed: {e}")
-    print("="*50 + "\n")
+    print("=" * 60 + "\n")
+    if was_training:
+        model.train()

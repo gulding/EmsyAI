@@ -24,7 +24,7 @@ Instead of just fine-tuning an existing model, I wanted to handle the entire pip
 
 ## 📉 Pretraining Hardware & Results
 
-Pretrained on 1x NVIDIA RTX GPU (24GB VRAM) using mixed-precision FP16 and AdamW with cosine decay. The model was trained for 15,000 steps. The loss curve behaved surprisingly well, decaying smoothly down to a final validation perplexity of 5.86.
+Pretrained on 1x NVIDIA RTX 3060 (12GB VRAM) using mixed-precision BF16/FP16 and AdamW with cosine decay. The model was trained for 15,000 steps. The loss curve behaved smoothly, decaying down to a final validation perplexity of 5.86.
 
 ![V4 Training Curve](v4_training_curve.png)
 
@@ -81,4 +81,4 @@ Building this taught me a lot about transformer stability. Here is what I'm fixi
 1. **QK-Norm:** I ran into severe attention logit explosions during scaling. V5 will inject RMSNorm on the Query and Key states to stabilize training.
 2. **Document-Aware Packing:** Currently, the tokenizer blindly concatenates text. V5 will respect document boundaries to prevent cross-document attention poisoning.
 3. **Tokenizer Byte Collisions:** I realized late in training that bytes 0-3 currently overlap with special tokens. I'll be rebuilding the tokenizer from scratch and expanding the vocab to 32K.
-4. **RoPE Scaling:** Lowering `head_dim` to 64 and adjusting `rope_theta` to 500,000 to better balance high/low frequency positional data at 4096 context.
+4. **RoPE Scaling:** Increasing `rope_theta` from 50,000 to 500,000 (with per-document position resets during packing) to better preserve long-range positional resolution up to 4096 context.

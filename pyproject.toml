@@ -10,8 +10,11 @@ requires-python = ">=3.12"
 dependencies = [
     "datasets>=5.0.1",
     "gguf>=0.19.0",
+    "human-eval>=1.0.3",
+    "matplotlib>=3.11.1",
     "numpy>=2.5.2",
     "requests>=2.34.2",
+    "tokenizers<1.0",
     "torch>=2.5.1",
     "tqdm>=4.70.0",
 ]

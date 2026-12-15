@@ -10,6 +10,9 @@ class ModelConfig:
     hidden_dim: int = 2048
     max_seq_len: int = 1024
     rope_theta: float = 10000.0
+    dropout: float = 0.0
+    rms_norm_eps: float = 1e-5
+    qk_norm: bool = False
 
 # V2: 88M parameter model
 V2_CONFIG = ModelConfig(
@@ -45,4 +48,19 @@ V4_CONFIG = ModelConfig(
     hidden_dim=2816,
     max_seq_len=4096,
     rope_theta=50000.0
+)
+
+# V5: 213M Architectural Upgrade (32K Vocab, QK-Norm, High RoPE Theta)
+V5_CONFIG = ModelConfig(
+    vocab_size=32000,
+    dim=1024,
+    n_layers=16,
+    n_heads=16,
+    n_kv_heads=4,
+    hidden_dim=2816,
+    max_seq_len=4096,
+    rope_theta=500000.0,
+    dropout=0.0,
+    rms_norm_eps=1e-6,
+    qk_norm=True
 )

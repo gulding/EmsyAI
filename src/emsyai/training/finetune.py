@@ -74,8 +74,8 @@ def finetune():
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--seq_len", type=int, default=512)
     parser.add_argument("--lr", type=float, default=5e-4)
-    parser.add_argument("--version", type=str, default="v3", choices=["v2", "v3"], help="Model version architecture")
-    parser.add_argument("--checkpoint", type=str, default="checkpoints_v3/model_step_5000.pt", help="Path to base model checkpoint")
+    parser.add_argument("--version", type=str, default="v4", choices=["v2", "v3", "v4"], help="Model version architecture")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints_v4/model_step_15000.pt", help="Path to base model checkpoint")
     args = parser.parse_args()
     
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -135,8 +135,8 @@ def finetune():
         
         # Save checkpoints periodically
         if step % 1000 == 0 or step == args.steps:
-            os.makedirs("checkpoints_v3/lora", exist_ok=True)
-            path = f"checkpoints_v3/lora/instruct_lora_step_{step}.pt"
+            os.makedirs(f"checkpoints_{args.version}/lora", exist_ok=True)
+            path = f"checkpoints_{args.version}/lora/instruct_lora_step_{step}.pt"
             lora_state_dict = {k: v for k, v in model.state_dict().items() if "lora_" in k}
             torch.save(lora_state_dict, path)
             print(f"\nSaved checkpoint to {path}")

@@ -8,6 +8,8 @@ import numpy as np
 
 from emsyai.model.transformer import EmsyAIModel
 from emsyai.config import V4_CONFIG
+from emsyai.tokenizer import BPETokenizer
+from emsyai.training.evaluate import evaluate_perplexity
 
 def get_lr(step: int, max_steps: int, warmup_steps: int, max_lr: float, min_lr: float = 1e-5):
     if step < warmup_steps:
@@ -155,6 +157,12 @@ def main():
                 print(f"Step {step+1:4d} | Loss: {lossf:.4f} | LR: {lr:.2e} | Tok/sec: {tok_sec:.2f} | Mem: {mem_mb:.0f} MB | Tokens: {tokens_seen:,}")
                 
             if (step + 1) % checkpoint_interval == 0:
+                # Evaluation
+                val_iter = data_generator(bin_path, V4_CONFIG.max_seq_len, micro_batch_size, tokens_seen + 1_000_000)
+                val_perp = evaluate_perplexity(model, val_iter, device)
+                print(f"\n--- Validation at step {step + 1} ---")
+                print(f"Perplexity: {val_perp:.2f}")
+                
                 ckpt_path = os.path.join(checkpoint_dir, f"model_step_{step+1}.pt")
                 torch.save({
                     'step': step + 1,

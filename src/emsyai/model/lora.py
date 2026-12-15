@@ -42,7 +42,25 @@ class LoRALinear(nn.Module):
         # This means at step 0, the model acts EXACTLY like the original base model.
         nn.init.zeros_(self.lora_B.weight)
 
+    def merge(self):
+        """Fold B @ A into the base linear weight for zero-overhead inference."""
+        if getattr(self, "merged", False):
+            return
+        delta_w = (self.lora_B.weight @ self.lora_A.weight) * self.scaling
+        self.linear.weight.data += delta_w
+        self.merged = True
+
+    def unmerge(self):
+        """Remove the folded weights if you need to resume training."""
+        if not getattr(self, "merged", False):
+            return
+        delta_w = (self.lora_B.weight @ self.lora_A.weight) * self.scaling
+        self.linear.weight.data -= delta_w
+        self.merged = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "merged", False):
+            return self.linear(x)
         # Base model forward
         base_output = self.linear(x)
         # LoRA forward
