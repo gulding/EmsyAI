@@ -5,14 +5,14 @@ from emsyai.model.transformer import EmsyAIModel
 from emsyai.tokenizer import BPETokenizer
 from emsyai.model.generate import generate
 from emsyai.chat import load_model
-from emsyai.model.lora import apply_lora
+from emsyai.model.lora import apply_lora, merge_lora
 
 def main():
     parser = argparse.ArgumentParser(description="EmsyAI Instruct Chat (LoRA)")
     parser.add_argument("--base_checkpoint", type=str, default="checkpoints_v3/model_step_5000.pt")
     parser.add_argument("--lora_checkpoint", type=str, default="checkpoints_v3/lora/instruct_lora_step_10000.pt")
     parser.add_argument("--tokenizer", type=str, default="dataset/tokenizer_v2.json")
-    parser.add_argument("--version", type=str, default="v4", choices=["v2", "v3", "v4", "v5"], help="Model version architecture")
+    parser.add_argument("--version", type=str, default="v5", choices=["v2", "v3", "v4", "v5", "v5_compact"], help="Model version architecture")
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument("--top_k", type=int, default=40)
     parser.add_argument("--top_p", type=float, default=0.9)
@@ -37,17 +37,18 @@ def chat_repl(base_checkpoint: str, lora_checkpoint: str, tokenizer_path: str, v
     print("Injecting LoRA architecture...")
     apply_lora(model, rank=8, alpha=16.0)
     
-    # 3. Load LoRA Weights
+    # 3. Load and merge LoRA Weights for zero-overhead inference
     if lora_checkpoint is not None and os.path.exists(lora_checkpoint):
         print(f"Loading LoRA weights from {lora_checkpoint}...")
-        lora_state = torch.load(lora_checkpoint, map_location=device, weights_only=True)
-        # strict=False because the base model weights are already loaded, we only update the lora_A/B ones.
+        lora_state = torch.load(lora_checkpoint, map_location="cpu", weights_only=True)
         model.load_state_dict(lora_state, strict=False)
+        model.to(device)
+        merge_lora(model)
     else:
         print("No valid LoRA checkpoint provided, proceeding with base model only.")
-    
+        model.to(device)
+
     model.eval()
-    model.to(device)
     
     print("\n" + "="*50)
     print(f"EmsyAI Instruct Chat (Device: {device})")

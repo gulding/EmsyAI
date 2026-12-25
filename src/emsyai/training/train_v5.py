@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -11,8 +12,11 @@ import torch
 import torch.nn.functional as F
 from torch.optim import AdamW
 
-from emsyai.config import V5_CONFIG
-from emsyai.model.packing import build_document_packing_tensors
+from emsyai.config import MODEL_CONFIGS
+from emsyai.model.packing import (
+    build_document_packing_tensors,
+    chunked_lm_head_cross_entropy_backward,
+)
 from emsyai.model.transformer import EmsyAIModel
 from emsyai.tokenizer import BPETokenizer
 from emsyai.training.evaluate import evaluate_loss_and_perplexity, generate_sample
@@ -26,20 +30,61 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def get_lr(step: int, max_steps: int, warmup_steps: int, max_lr: float, min_lr: float = 1e-5) -> float:
+def get_lr(
+    step: int,
+    max_steps: int,
+    warmup_steps: int,
+    max_lr: float,
+    min_lr: float = 1e-5,
+    schedule: str = "wsd",
+    phase: str = "full",
+    decay_steps: int = 0,
+    phase_start_step: int = 0,
+) -> float:
+    """
+    Learning rate schedules:
+      - `wsd` (Warmup-Stable-Decay, default):
+          * `phase="stable"`: linear warmup then constant `max_lr` indefinitely.
+          * `phase="decay"`: 1-sqrt cooldown from `max_lr` to `min_lr` over `[phase_start_step, max_steps]`.
+          * `phase="full"`: warmup -> constant plateau -> 1-sqrt cooldown over final `decay_steps`.
+      - `cosine`: standard linear warmup + cosine decay over `[0, max_steps]`.
+    """
+    if schedule == "cosine":
+        if step < warmup_steps:
+            return max_lr * (step + 1) / max(warmup_steps, 1)
+        if step >= max_steps:
+            return min_lr
+        decay_ratio = (step - warmup_steps) / max(max_steps - warmup_steps, 1)
+        coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+        return min_lr + coeff * (max_lr - min_lr)
+
+    # WSD schedule
+    if phase == "decay":
+        total_decay = max(max_steps - phase_start_step, 1)
+        progress = min(max((step - phase_start_step) / total_decay, 0.0), 1.0)
+        return min_lr + (max_lr - min_lr) * (1.0 - math.sqrt(progress))
+
     if step < warmup_steps:
         return max_lr * (step + 1) / max(warmup_steps, 1)
+
+    if phase == "stable":
+        return max_lr
+
+    # phase == "full"
+    eff_decay = max(decay_steps, 1)
+    decay_start = max(warmup_steps, max_steps - eff_decay)
+    if step < decay_start:
+        return max_lr
     if step >= max_steps:
         return min_lr
-    decay_ratio = (step - warmup_steps) / max(max_steps - warmup_steps, 1)
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
-    return min_lr + coeff * (max_lr - min_lr)
+    progress = (step - decay_start) / max(max_steps - decay_start, 1)
+    return min_lr + (max_lr - min_lr) * (1.0 - math.sqrt(progress))
 
 
 class ShardedTokenLoader:
     """
-    Deterministic, resumable sharded uint16 token loader with epoch-level shard shuffling
-    and within-shard chunk shuffling.
+    Deterministic, resumable sharded uint16 token loader with epoch-level shard shuffling,
+    within-shard chunk shuffling, and pinned uint16 staging buffers (4x less PCIe traffic).
     """
 
     def __init__(
@@ -49,6 +94,7 @@ class ShardedTokenLoader:
         batch_size: int,
         seed: int = 42,
         shuffle: bool = True,
+        pin_memory: bool = False,
     ):
         if not shard_paths:
             raise ValueError("ShardedTokenLoader requires at least one shard file.")
@@ -57,6 +103,7 @@ class ShardedTokenLoader:
         self.batch_size = batch_size
         self.seed = seed
         self.shuffle = shuffle
+        self.pin_memory = pin_memory
 
         self.shard_lengths = [len(np.memmap(p, dtype=np.uint16, mode="r")) for p in self.shard_paths]
         self.total_tokens = sum(self.shard_lengths)
@@ -86,10 +133,11 @@ class ShardedTokenLoader:
         path = self.shard_paths[shard_idx]
         self._active_mmap = np.memmap(path, dtype=np.uint16, mode="r")
 
-        # Each sequence needs seq_len + 1 tokens (x and 1-shifted y); step by seq_len
         num_chunks = (len(self._active_mmap) - 1) // self.seq_len
         if num_chunks <= 0:
-            raise ValueError(f"Shard {path} ({len(self._active_mmap)} tokens) is shorter than seq_len+1 ({self.seq_len + 1}).")
+            raise ValueError(
+                f"Shard {path} ({len(self._active_mmap)} tokens) is shorter than seq_len+1 ({self.seq_len + 1})."
+            )
 
         indices = np.arange(num_chunks, dtype=np.int64)
         if self.shuffle:
@@ -112,14 +160,11 @@ class ShardedTokenLoader:
         self._init_epoch(self.epoch)
         self._load_shard(self.shard_pos)
         saved_chunk_pos = int(state.get("chunk_pos", 0))
-        if saved_chunk_pos < len(self._chunk_order):
-            self.chunk_pos = saved_chunk_pos
-        else:
-            self.chunk_pos = 0
+        self.chunk_pos = saved_chunk_pos if saved_chunk_pos < len(self._chunk_order) else 0
 
     def next_batch(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        xs = np.empty((self.batch_size, self.seq_len), dtype=np.int64)
-        ys = np.empty((self.batch_size, self.seq_len), dtype=np.int64)
+        xs = np.empty((self.batch_size, self.seq_len), dtype=np.uint16)
+        ys = np.empty((self.batch_size, self.seq_len), dtype=np.uint16)
 
         for b in range(self.batch_size):
             if self.chunk_pos >= len(self._chunk_order):
@@ -133,11 +178,16 @@ class ShardedTokenLoader:
             chunk_idx = int(self._chunk_order[self.chunk_pos])
             self.chunk_pos += 1
             start = chunk_idx * self.seq_len
-            window = self._active_mmap[start : start + self.seq_len + 1].astype(np.int64)
+            window = self._active_mmap[start : start + self.seq_len + 1]
             xs[b] = window[:-1]
             ys[b] = window[1:]
 
-        return torch.from_numpy(xs), torch.from_numpy(ys)
+        tx = torch.from_numpy(xs)
+        ty = torch.from_numpy(ys)
+        if self.pin_memory:
+            tx = tx.pin_memory()
+            ty = ty.pin_memory()
+        return tx, ty
 
 
 def fixed_val_batches(val_path: str, seq_len: int, batch_size: int, max_batches: int):
@@ -204,15 +254,17 @@ def save_checkpoint(
     best_val_loss: float,
     lr: float,
     tokenizer_sha: str,
+    config_name: str,
     eos_id: int,
     seq_len: int,
     loader_state: Dict,
 ):
+    raw_model = model._orig_mod if hasattr(model, "_orig_mod") else model
     tmp_path = path + ".tmp"
     torch.save(
         {
             "step": step,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": raw_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scaler_state_dict": scaler.state_dict(),
             "tokens_seen": tokens_seen,
@@ -221,7 +273,8 @@ def save_checkpoint(
             "best_val_loss": best_val_loss,
             "lr": lr,
             "tokenizer_sha256": tokenizer_sha,
-            "vocab_size": model.vocab_size,
+            "config_name": config_name,
+            "vocab_size": raw_model.vocab_size,
             "eos_token_id": eos_id,
             "seq_len": seq_len,
             "loader_state": loader_state,
@@ -232,21 +285,33 @@ def save_checkpoint(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train EmsyAI-v5 with sharded data, document-aware packing, and held-out validation")
+    parser = argparse.ArgumentParser(
+        description="Train EmsyAI-v5 / v5_compact with WSD schedule, sharded data, document-aware packing, FlexAttention, and torch.compile"
+    )
+    parser.add_argument("--config", type=str, default="v5", choices=["v5", "v5_compact"], help="Model size: v5 (213M) or v5_compact (~138M)")
     parser.add_argument("--data-dir", type=str, default=os.path.join("dataset", "v5_shards"))
     parser.add_argument("--tokenizer", type=str, default=os.path.join("dataset", "tokenizer_v5.json"))
     parser.add_argument("--checkpoint-dir", type=str, default="checkpoints_v5")
     parser.add_argument("--resume", action="store_true", help="Resume from the latest compatible checkpoint")
-    parser.add_argument("--seq-len", type=int, default=2048, help="Training context window (default: 2048; extend to 4096 at end)")
-    parser.add_argument("--micro-batch-size", type=int, default=2, help="Micro-batch size per forward pass (2 at T=2048, 4 at T=1024, 1 at T=4096)")
-    parser.add_argument("--grad-accum", type=int, default=32, help="Gradient accumulation steps (default: 32 -> 131,072 tok/step)")
-    parser.add_argument("--max-steps", type=int, default=15258, help="Total optimizer steps (~2.0B tokens at 131,072 tok/step)")
+    parser.add_argument("--reset-loader", action="store_true", help="Reset dataloader position on --resume (useful when switching to Stage-2 annealing shards)")
+    parser.add_argument("--seq-len", type=int, default=1024, help="Stage-1 default 1024 (fastest on RTX 3060); use 4096 in Stage-2 decay")
+    parser.add_argument("--micro-batch-size", type=int, default=6, help="6 at T=1024, 2-3 at T=2048, 1 at T=4096")
+    parser.add_argument("--grad-accum", type=int, default=22, help="Grad accum steps (default 22 * 6 * 1024 = 135,168 tok/step)")
+    parser.add_argument("--max-steps", type=int, default=14800, help="Total optimizer steps (~2.0B tokens at 135,168 tok/step)")
     parser.add_argument("--warmup-steps", type=int, default=500)
-    parser.add_argument("--max-lr", type=float, default=3e-4)
+    parser.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
+    parser.add_argument("--phase", type=str, default="full", choices=["full", "stable", "decay"], help="WSD phase: full (warmup+stable+decay), stable (hold peak LR), decay (cooldown from resume step)")
+    parser.add_argument("--decay-frac", type=float, default=0.15, help="Fraction of max_steps used for WSD cooldown when phase=full")
+    parser.add_argument("--decay-steps", type=int, default=0, help="Explicit WSD cooldown steps (overrides --decay-frac if > 0)")
+    parser.add_argument("--max-lr", type=float, default=6e-4, help="Peak LR (QK-Norm supports 5e-4..6e-4 cleanly)")
     parser.add_argument("--min-lr", type=float, default=1e-5)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--pack-mode", type=str, default="doc_aware", choices=["doc_aware", "causal"], help="Attention packing mode")
+    parser.add_argument("--pack-mode", type=str, default="doc_aware", choices=["doc_aware", "causal"])
+    parser.add_argument("--attn-backend", type=str, default="sdpa", choices=["sdpa", "flex"], help="sdpa (Windows/Linux) or flex (block-sparse FlexAttention, requires Triton/Linux)")
+    parser.add_argument("--compile", action="store_true", help="Compile transformer trunk with torch.compile + Triton (Linux/WSL2/Docker)")
+    parser.add_argument("--chunked-ce", type=int, default=1024, help="Chunk size for LM-head cross-entropy (~0.9GB VRAM saved; 0 disables)")
+    parser.add_argument("--grad-checkpoint", action="store_true", help="Enable activation checkpointing")
     parser.add_argument("--log-interval", type=int, default=10)
     parser.add_argument("--eval-interval", type=int, default=250)
     parser.add_argument("--eval-batches", type=int, default=40)
@@ -255,8 +320,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    if args.seq_len > V5_CONFIG.max_seq_len:
-        raise ValueError(f"--seq-len {args.seq_len} exceeds V5_CONFIG.max_seq_len ({V5_CONFIG.max_seq_len}).")
+    cfg = MODEL_CONFIGS[args.config]
+    if args.seq_len > cfg.max_seq_len:
+        raise ValueError(f"--seq-len {args.seq_len} exceeds {args.config} max_seq_len ({cfg.max_seq_len}).")
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
@@ -270,6 +336,25 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
+    has_triton = importlib.util.find_spec("triton") is not None
+    use_compile = args.compile
+    attn_backend = args.attn_backend
+
+    if use_compile and not has_triton:
+        print(
+            "WARNING: --compile requested, but Triton is not installed in this Python environment "
+            "(standard on native Windows). Falling back to eager mode. "
+            "Use `scripts/run_docker_train.ps1` (WSL2/Docker) for Triton + torch.compile."
+        )
+        use_compile = False
+
+    if attn_backend == "flex" and not has_triton:
+        print(
+            "WARNING: --attn-backend flex requires Triton (Linux/WSL2/Docker). "
+            "Falling back to --attn-backend sdpa."
+        )
+        attn_backend = "sdpa"
+
     if not os.path.exists(args.tokenizer):
         raise FileNotFoundError(f"Tokenizer {args.tokenizer} not found. Run scripts/train_tokenizer_v5.py first.")
 
@@ -279,28 +364,36 @@ def main():
     eos_id = tokenizer.eos_token_id
     print(f"Loaded tokenizer: backend={tokenizer.backend}, vocab={tokenizer.vocab_size:,}, eos_id={eos_id}")
 
-    if tokenizer.vocab_size != V5_CONFIG.vocab_size:
-        raise ValueError(
-            f"Tokenizer vocab_size ({tokenizer.vocab_size}) != V5_CONFIG.vocab_size ({V5_CONFIG.vocab_size})."
-        )
+    if tokenizer.vocab_size != cfg.vocab_size:
+        raise ValueError(f"Tokenizer vocab_size ({tokenizer.vocab_size}) != {args.config} vocab_size ({cfg.vocab_size}).")
 
     train_shards, val_path, val_bytes_per_tok, _ = discover_dataset(args.data_dir, tokenizer_sha)
     train_loader = ShardedTokenLoader(
-        train_shards, seq_len=args.seq_len, batch_size=args.micro_batch_size, seed=args.seed, shuffle=True
+        train_shards,
+        seq_len=args.seq_len,
+        batch_size=args.micro_batch_size,
+        seed=args.seed,
+        shuffle=True,
+        pin_memory=(device == "cuda"),
     )
 
     tokens_per_step = args.micro_batch_size * args.seq_len * args.grad_accum
     planned_tokens = args.max_steps * tokens_per_step
     planned_epochs = planned_tokens / max(train_loader.total_tokens, 1)
+    decay_steps = args.decay_steps if args.decay_steps > 0 else max(1, int(args.max_steps * args.decay_frac))
 
     print(
         f"Dataset: {len(train_shards)} train shard(s), {train_loader.total_tokens:,} unique train tokens | "
         f"val={'yes' if val_path else 'NONE'}"
     )
     print(
-        f"Schedule: seq_len={args.seq_len}, micro_batch={args.micro_batch_size}, grad_accum={args.grad_accum} "
-        f"({tokens_per_step:,} tok/step), max_steps={args.max_steps:,} -> {planned_tokens / 1e9:.2f}B tokens "
-        f"({planned_epochs:.2f} epochs)"
+        f"Schedule: config={args.config}, lr={args.lr_schedule}({args.phase}, peak={args.max_lr:.1e}, decay_steps={decay_steps}), "
+        f"seq_len={args.seq_len}, micro_batch={args.micro_batch_size}, grad_accum={args.grad_accum} "
+        f"({tokens_per_step:,} tok/step), max_steps={args.max_steps:,} -> {planned_tokens / 1e9:.2f}B tok ({planned_epochs:.2f} epochs)"
+    )
+    print(
+        f"Runtime:  pack_mode={args.pack_mode}, attn={attn_backend}, compile={use_compile}, "
+        f"chunked_ce={args.chunked_ce}, grad_ckpt={args.grad_checkpoint}"
     )
     if planned_epochs > 3.0:
         print(
@@ -308,15 +401,16 @@ def main():
             f"Expect overfitting unless you prepare more shards or lower --max-steps."
         )
 
-    model = EmsyAIModel(**V5_CONFIG.__dict__).to(device)
+    model = EmsyAIModel(**cfg.__dict__).to(device)
+    if args.grad_checkpoint:
+        model.set_gradient_checkpointing(True)
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"Initialized EmsyAI-v5 ({n_params / 1e6:.1f}M params | dim={V5_CONFIG.dim}, "
-        f"layers={V5_CONFIG.n_layers}, vocab={V5_CONFIG.vocab_size}, dropout={V5_CONFIG.dropout}, "
-        f"qk_norm={V5_CONFIG.qk_norm}, rope_theta={V5_CONFIG.rope_theta:g})"
+        f"Initialized EmsyAI-{args.config} ({n_params / 1e6:.1f}M params | dim={cfg.dim}, "
+        f"layers={cfg.n_layers}, heads={cfg.n_heads}/{cfg.n_kv_heads}, vocab={cfg.vocab_size}, "
+        f"fused_proj={cfg.fused_projections}, qk_norm={cfg.qk_norm}, rope_theta={cfg.rope_theta:g})"
     )
 
-    # Weight decay only on >=2D tensors (Linear & Embedding weights), not RMSNorm scales
     param_dict = {pn: p for pn, p in model.named_parameters() if p.requires_grad}
     decay_params = [p for p in param_dict.values() if p.dim() >= 2]
     nodecay_params = [p for p in param_dict.values() if p.dim() < 2]
@@ -340,9 +434,7 @@ def main():
 
     if args.resume:
         checkpoints = [
-            f
-            for f in os.listdir(args.checkpoint_dir)
-            if f.endswith(".pt") and f != "best_model.pt"
+            f for f in os.listdir(args.checkpoint_dir) if f.endswith(".pt") and f != "best_model.pt"
         ]
         if checkpoints:
             checkpoints.sort(key=lambda x: os.path.getmtime(os.path.join(args.checkpoint_dir, x)))
@@ -354,11 +446,16 @@ def main():
             if ckpt_sha != tokenizer_sha:
                 raise RuntimeError(
                     f"Refusing to resume {latest_ckpt}: checkpoint tokenizer_sha256={ckpt_sha} "
-                    f"does not match current tokenizer {tokenizer_sha[:12]}. "
-                    f"Move or remove incompatible checkpoints before starting fresh."
+                    f"does not match current tokenizer {tokenizer_sha[:12]}."
+                )
+            ckpt_cfg = ckpt.get("config_name")
+            if ckpt_cfg and ckpt_cfg != args.config:
+                raise RuntimeError(
+                    f"Refusing to resume {latest_ckpt}: checkpoint config={ckpt_cfg} != --config {args.config}."
                 )
 
-            model.load_state_dict(ckpt["model_state_dict"])
+            state = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model_state_dict"].items()}
+            model.load_state_dict(state)
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
             if "scaler_state_dict" in ckpt:
                 scaler.load_state_dict(ckpt["scaler_state_dict"])
@@ -366,43 +463,82 @@ def main():
             start_step = int(ckpt.get("step", 0))
             tokens_seen = int(ckpt.get("tokens_seen", 0))
             best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
-            if "loader_state" in ckpt:
+            if not args.reset_loader and "loader_state" in ckpt:
                 train_loader.load_state_dict(ckpt["loader_state"])
-            del ckpt
+            del ckpt, state
             if device == "cuda":
                 torch.cuda.empty_cache()
             print(f"Resumed at step {start_step:,} ({tokens_seen:,} tokens seen, epoch {train_loader.epoch}).")
         else:
             print("No checkpoints found in checkpoint dir. Starting from scratch.")
 
+    # Compile only the training trunk function so model.state_dict() stays clean and
+    # eval/generate_sample never trigger dynamic-shape recompilation.
+    forward_hidden_fn = torch.compile(model.forward_hidden) if use_compile else model.forward_hidden
+    forward_full_fn = torch.compile(model.forward) if (use_compile and args.chunked_ce <= 0) else model.forward
+
     doc_aware = args.pack_mode == "doc_aware"
     causal_cache = (
         torch.tril(torch.ones((args.seq_len, args.seq_len), dtype=torch.bool, device=device)).unsqueeze(0)
+        if (doc_aware and attn_backend == "sdpa")
+        else None
+    )
+    t_idx_cache = (
+        torch.arange(args.seq_len, device=device).unsqueeze(0).expand(args.micro_batch_size, args.seq_len)
+        if doc_aware
+        else None
+    )
+    zero_idx_cache = (
+        torch.zeros((args.micro_batch_size, args.seq_len), dtype=torch.long, device=device)
         if doc_aware
         else None
     )
     metrics_path = os.path.join(args.checkpoint_dir, "metrics_v5.jsonl")
 
-    print(f"\nStarting V5 training from step {start_step} to {args.max_steps} (pack_mode={args.pack_mode})...")
+    print(f"\nStarting V5 training from step {start_step} to {args.max_steps}...")
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
     t0 = time.perf_counter()
     tokens_since_log = 0
     lossf = 0.0
-    lr = get_lr(start_step, args.max_steps, args.warmup_steps, args.max_lr, args.min_lr)
+    phase_start_step = start_step
+    lr = get_lr(
+        start_step,
+        args.max_steps,
+        args.warmup_steps,
+        args.max_lr,
+        args.min_lr,
+        schedule=args.lr_schedule,
+        phase=args.phase,
+        decay_steps=decay_steps,
+        phase_start_step=phase_start_step,
+    )
     step = start_step
+    use_amp = device == "cuda"
 
     try:
         for step in range(start_step, args.max_steps):
-            lr = get_lr(step, args.max_steps, args.warmup_steps, args.max_lr, args.min_lr)
+            lr = get_lr(
+                step,
+                args.max_steps,
+                args.warmup_steps,
+                args.max_lr,
+                args.min_lr,
+                schedule=args.lr_schedule,
+                phase=args.phase,
+                decay_steps=decay_steps,
+                phase_start_step=phase_start_step,
+            )
             for param_group in optimizer.param_groups:
                 param_group["lr"] = lr
 
-            lossf = 0.0
+            loss_acc = torch.zeros((), device=device, dtype=torch.float32)
+
             for _ in range(args.grad_accum):
-                x, y = train_loader.next_batch()
-                x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+                x_cpu, y_cpu = train_loader.next_batch()
+                x = x_cpu.to(device, non_blocking=True).long()
+                y = y_cpu.to(device, non_blocking=True).long()
 
                 attention_mask, position_ids, targets = build_document_packing_tensors(
                     x,
@@ -411,20 +547,33 @@ def main():
                     dtype=dtype,
                     doc_aware=doc_aware,
                     causal_mask=causal_cache,
+                    t_idx=t_idx_cache,
+                    zero_idx=zero_idx_cache,
+                    attn_backend=attn_backend,
                 )
 
-                use_amp = device == "cuda"
                 with torch.amp.autocast(device_type="cuda" if use_amp else "cpu", dtype=dtype, enabled=use_amp):
-                    logits, _ = model(x, attention_mask=attention_mask, position_ids=position_ids)
-                    loss = F.cross_entropy(
-                        logits.view(-1, logits.size(-1)),
-                        targets.view(-1),
-                        ignore_index=-100,
-                    )
-                    scaled_loss = loss / args.grad_accum
+                    if args.chunked_ce > 0:
+                        h, _ = forward_hidden_fn(x, attention_mask=attention_mask, position_ids=position_ids)
+                        scaled_loss = chunked_lm_head_cross_entropy_backward(
+                            h,
+                            model.output,
+                            targets,
+                            chunk_size=args.chunked_ce,
+                            loss_scale_div=args.grad_accum,
+                            scaler=scaler,
+                        )
+                    else:
+                        logits, _ = forward_full_fn(x, attention_mask=attention_mask, position_ids=position_ids)
+                        loss = F.cross_entropy(
+                            logits.view(-1, logits.size(-1)),
+                            targets.view(-1),
+                            ignore_index=-100,
+                        )
+                        scaled_loss = loss / args.grad_accum
+                        scaler.scale(scaled_loss).backward()
 
-                scaler.scale(scaled_loss).backward()
-                lossf += float(scaled_loss.item())
+                loss_acc += scaled_loss.detach().float()
                 step_toks = x.numel()
                 tokens_seen += step_toks
                 tokens_since_log += step_toks
@@ -436,8 +585,14 @@ def main():
             optimizer.zero_grad(set_to_none=True)
 
             next_step = step + 1
+            need_log = next_step % args.log_interval == 0 or step == start_step
+            need_ckpt = next_step % args.checkpoint_interval == 0 or next_step == args.max_steps
+            need_eval = val_path is not None and (next_step % args.eval_interval == 0 or next_step == args.max_steps)
 
-            if next_step % args.log_interval == 0 or step == start_step:
+            if need_log or need_ckpt or need_eval:
+                lossf = float(loss_acc.item())
+
+            if need_log:
                 if device == "cuda":
                     torch.cuda.synchronize()
                 t1 = time.perf_counter()
@@ -468,7 +623,7 @@ def main():
                         + "\n"
                     )
 
-            if val_path is not None and (next_step % args.eval_interval == 0 or next_step == args.max_steps):
+            if need_eval:
                 val_iter = fixed_val_batches(val_path, args.seq_len, args.micro_batch_size, args.eval_batches)
                 val_loss, val_ppl, val_n_toks = evaluate_loss_and_perplexity(
                     model,
@@ -520,13 +675,13 @@ def main():
                         best_val_loss,
                         lr,
                         tokenizer_sha,
+                        args.config,
                         eos_id,
                         args.seq_len,
                         train_loader.state_dict(),
                     )
                     print(f"  Saved new best checkpoint to {best_path} (val_loss={val_loss:.4f})")
 
-                # Reset log timer so eval time does not distort training Tok/sec
                 if device == "cuda":
                     torch.cuda.synchronize()
                 t0 = time.perf_counter()
@@ -537,7 +692,7 @@ def main():
                     torch.cuda.synchronize()
                 t0 = time.perf_counter()
 
-            if next_step % args.checkpoint_interval == 0 or next_step == args.max_steps:
+            if need_ckpt:
                 ckpt_path = os.path.join(args.checkpoint_dir, f"model_step_{next_step}.pt")
                 save_checkpoint(
                     ckpt_path,
@@ -551,6 +706,7 @@ def main():
                     best_val_loss,
                     lr,
                     tokenizer_sha,
+                    args.config,
                     eos_id,
                     args.seq_len,
                     train_loader.state_dict(),
@@ -575,6 +731,7 @@ def main():
             best_val_loss,
             lr,
             tokenizer_sha,
+            args.config,
             eos_id,
             args.seq_len,
             train_loader.state_dict(),

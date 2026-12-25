@@ -1,0 +1,18 @@
+# Linux + CUDA 12.4 + PyTorch 2.6 + Triton runtime for EmsyAI V5 training
+# Unlocks `torch.compile` + block-sparse `flex_attention` on Windows via Docker Desktop + WSL2.
+FROM pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_DISABLE_SYMLINKS_WARNING=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /workspace
+
+RUN pip install --upgrade pip && \
+    pip install "tokenizers<1.0" datasets gguf numpy tqdm matplotlib requests
+
+# Code is mounted at runtime from D:\EmsyAI -> /workspace with PYTHONPATH=/workspace/src
+ENV PYTHONPATH=/workspace/src
+
+CMD ["python", "src/emsyai/training/train_v5.py", "--compile", "--attn-backend", "flex"]

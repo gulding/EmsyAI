@@ -1,35 +1,33 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
 
 class RMSNorm(nn.Module):
     """
     Root Mean Square Normalization (RMSNorm)
-    
+
     Formula:
     RMSNorm(x) = (x / sqrt(Mean(x^2) + eps)) * weight
-    
-    Why RMSNorm?
-    Traditional LayerNorm centers the activations (subtracts the mean) before scaling by the variance.
-    Researchers found that the centering operation is computationally expensive and doesn't actually 
-    help the model much. RMSNorm removes the mean-centering, scaling only by the Root Mean Square.
-    This saves memory and compute (about 10-50% faster) while maintaining training stability.
+
+    Uses PyTorch's fused C++/CUDA `F.rms_norm` kernel when available (PyTorch >= 2.4),
+    avoiding multiple elementwise kernel launches and intermediate FP32 activation copies.
     """
+
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
+        self.dim = dim
         self.eps = eps
-        # The learnable scaling parameter (gamma), initialized to ones.
         self.weight = nn.Parameter(torch.ones(dim))
+        self._has_fused = hasattr(F, "rms_norm")
 
     def _norm(self, x: torch.Tensor) -> torch.Tensor:
-        # Calculate the mean of the squares along the last dimension (the feature dimension).
-        # keepdim=True ensures the shape stays (B, T, 1) so it broadcasts correctly when dividing.
         rms = torch.mean(x.pow(2), dim=-1, keepdim=True)
-        # Scale the input by the inverse of the root mean square
         return x * torch.rsqrt(rms + self.eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Normalize and then multiply by the learnable weight parameter
-        # We ensure x is cast to float32 before squaring to prevent overflow,
-        # which is a common issue in mixed precision training.
+        if self._has_fused:
+            w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            return F.rms_norm(x, (self.dim,), w, self.eps)
         output = self._norm(x.float()).type_as(x)
         return output * self.weight

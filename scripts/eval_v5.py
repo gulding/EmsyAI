@@ -12,18 +12,13 @@ import torch.nn.functional as F
 from datasets import load_dataset
 from tqdm import tqdm
 
-from emsyai.config import ModelConfig, V2_CONFIG, V3_CONFIG, V4_CONFIG, V5_CONFIG
+from emsyai.config import MODEL_CONFIGS, ModelConfig
 from emsyai.model.transformer import EmsyAIModel
 from emsyai.tokenizer import BPETokenizer
 from emsyai.training.evaluate import evaluate_loss_and_perplexity
 from emsyai.training.train_v5 import fixed_val_batches
 
-VERSION_CONFIGS: Dict[str, ModelConfig] = {
-    "v2": V2_CONFIG,
-    "v3": V3_CONFIG,
-    "v4": V4_CONFIG,
-    "v5": V5_CONFIG,
-}
+VERSION_CONFIGS: Dict[str, ModelConfig] = MODEL_CONFIGS
 
 
 def load_eval_model(
@@ -40,37 +35,32 @@ def load_eval_model(
     model = EmsyAIModel(**cfg.__dict__)
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     state = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
+    state = {k.replace("_orig_mod.", ""): v for k, v in state.items()}
     model.load_state_dict(state)
 
     if lora_path:
-        from emsyai.model.lora import apply_lora
+        from emsyai.model.lora import apply_lora, merge_lora
 
         apply_lora(model, rank=8, alpha=16.0)
         lora_state = torch.load(lora_path, map_location="cpu", weights_only=False)
         model.load_state_dict(lora_state, strict=False)
+        merge_lora(model)
 
     model.to(device)
     model.eval()
     return model, tokenizer, cfg
 
 
-@torch.no_grad()
-def score_continuation(
-    model: EmsyAIModel,
-    tokenizer: BPETokenizer,
-    context: str,
-    continuation: str,
-    device: str,
-    dtype: torch.dtype,
-) -> Tuple[float, int, bool]:
+def _prepare_continuation_item(
+    ctx_ids: List[int],
+    full_ids: List[int],
+    cont_fallback_fn,
+    max_seq_len: int,
+) -> Tuple[List[int], int, List[int]]:
     """
-    Computes exact `log P(continuation | context)` using lm-eval-harness boundary handling.
-    Returns `(sum_logprob, n_target_tokens, greedy_exact_match)`.
+    Returns `(inp_ids, prefix_len, tgt_ids)` with lm-eval-harness boundary handling.
+    Logit index `prefix_len - 1 + j` predicts `tgt_ids[j]`.
     """
-    ctx_ids = tokenizer.encode(context)
-    full_ids = tokenizer.encode(context + continuation)
-
-    # Locate boundary where continuation diverges from context (handles rare cross-boundary BPE merges)
     prefix_len = 0
     limit = min(len(ctx_ids), len(full_ids))
     while prefix_len < limit and ctx_ids[prefix_len] == full_ids[prefix_len]:
@@ -79,33 +69,131 @@ def score_continuation(
     if prefix_len == 0:
         prefix_len = 1
     if len(full_ids) <= prefix_len:
-        # Fallback: encode separately if merge collapsed continuation completely
-        cont_ids = tokenizer.encode(continuation)
+        cont_ids = cont_fallback_fn()
         if not cont_ids:
-            return 0.0, 0, False
+            return [], 0, []
         full_ids = ctx_ids + cont_ids
         prefix_len = len(ctx_ids)
 
-    max_len = model.max_seq_len
-    if len(full_ids) > max_len + 1:
-        trim = len(full_ids) - (max_len + 1)
+    if len(full_ids) > max_seq_len + 1:
+        trim = len(full_ids) - (max_seq_len + 1)
         full_ids = full_ids[trim:]
         prefix_len = max(1, prefix_len - trim)
 
-    inp = torch.tensor([full_ids[:-1]], dtype=torch.long, device=device)
-    tgt = torch.tensor(full_ids[prefix_len:], dtype=torch.long, device=device)
+    return full_ids[:-1], prefix_len, full_ids[prefix_len:]
 
+
+@torch.inference_mode()
+def score_continuation(
+    model: EmsyAIModel,
+    tokenizer: BPETokenizer,
+    context: str,
+    continuation: str,
+    device: str,
+    dtype: torch.dtype,
+) -> Tuple[float, int, bool]:
+    """Single-item exact `log P(continuation | context)` scorer."""
+    res = score_continuations_batched(
+        model, tokenizer, [(context, continuation)], device=device, dtype=dtype, max_batch_tokens=4096
+    )
+    return res[0]
+
+
+@torch.inference_mode()
+def score_continuations_batched(
+    model: EmsyAIModel,
+    tokenizer: BPETokenizer,
+    pairs: List[Tuple[str, str]],
+    device: str,
+    dtype: torch.dtype,
+    max_batch_tokens: int = 16384,
+    max_batch_size: int = 32,
+    desc: Optional[str] = None,
+) -> List[Tuple[float, int, bool]]:
+    """
+    Length-sorted, right-padded batched causal log-likelihood scorer.
+
+    In a decoder-only causal model (`is_causal=True`), right-padding tokens at positions
+    >= len(seq) can never be attended to by earlier positions < len(seq). That means
+    batched scoring hits the fast FlashAttention causal kernel with zero padding mask
+    while returning mathematically identical log-probs to batch_size=1.
+    """
+    if not pairs:
+        return []
+
+    contexts = [c for c, _ in pairs]
+    full_texts = [c + k for c, k in pairs]
+
+    ctx_ids_all = tokenizer.encode_batch(contexts, allowed_special=None)
+    full_ids_all = tokenizer.encode_batch(full_texts, allowed_special=None)
+
+    prepared = []
+    for idx, (ctx_ids, full_ids) in enumerate(zip(ctx_ids_all, full_ids_all)):
+        cont_str = pairs[idx][1]
+        inp_ids, prefix_len, tgt_ids = _prepare_continuation_item(
+            ctx_ids,
+            full_ids,
+            lambda s=cont_str: tokenizer.encode(s, allowed_special=None),
+            model.max_seq_len,
+        )
+        prepared.append((idx, inp_ids, prefix_len, tgt_ids))
+
+    # Sort descending by length so batches have minimal padding waste and peak memory hits early
+    order = sorted(range(len(prepared)), key=lambda i: len(prepared[i][1]), reverse=True)
+    results: List[Optional[Tuple[float, int, bool]]] = [None] * len(prepared)
+
+    pad_id = tokenizer.pad_token_id
     use_amp = "cuda" in device and dtype in (torch.bfloat16, torch.float16)
-    with torch.amp.autocast(device_type="cuda" if "cuda" in device else "cpu", dtype=dtype, enabled=use_amp):
-        logits, _ = model(inp)
 
-    # Logit at position i predicts token i+1; continuation starts at full_ids[prefix_len]
-    cont_logits = logits[0, prefix_len - 1 : len(full_ids) - 1, :].float()
-    log_probs = F.log_softmax(cont_logits, dim=-1)
-    token_log_probs = log_probs.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+    pbar = tqdm(total=len(order), desc=desc, leave=False) if desc else None
+    pos = 0
+    n = len(order)
+    while pos < n:
+        first_len = len(prepared[order[pos]][1])
+        if first_len == 0:
+            orig_idx = prepared[order[pos]][0]
+            results[orig_idx] = (0.0, 0, False)
+            pos += 1
+            if pbar:
+                pbar.update(1)
+            continue
 
-    greedy_match = bool(torch.equal(cont_logits.argmax(dim=-1), tgt))
-    return float(token_log_probs.sum().item()), int(tgt.numel()), greedy_match
+        # Dynamic batch size capped by token budget (max_seq_len_in_batch * B <= max_batch_tokens)
+        bs = max(1, min(max_batch_size, max_batch_tokens // max(first_len, 1)))
+        batch_indices = order[pos : pos + bs]
+        # Exclude empty items from this batch
+        batch_items = [prepared[i] for i in batch_indices if len(prepared[i][1]) > 0]
+        empty_items = [prepared[i] for i in batch_indices if len(prepared[i][1]) == 0]
+        for orig_idx, _, _, _ in empty_items:
+            results[orig_idx] = (0.0, 0, False)
+
+        B = len(batch_items)
+        max_len = max(len(item[1]) for item in batch_items)
+        inp_tensor = torch.full((B, max_len), pad_id, dtype=torch.long)
+        for bi, (_, inp_ids, _, _) in enumerate(batch_items):
+            inp_tensor[bi, : len(inp_ids)] = torch.tensor(inp_ids, dtype=torch.long)
+
+        inp_gpu = inp_tensor.to(device, non_blocking=True)
+        with torch.amp.autocast(device_type="cuda" if "cuda" in device else "cpu", dtype=dtype, enabled=use_amp):
+            logits, _ = model(inp_gpu)
+
+        for bi, (orig_idx, inp_ids, prefix_len, tgt_ids) in enumerate(batch_items):
+            seq_len = len(inp_ids)
+            cont_logits = logits[bi, prefix_len - 1 : seq_len, :].float()
+            tgt = torch.tensor(tgt_ids, dtype=torch.long, device=device)
+            log_probs = F.log_softmax(cont_logits, dim=-1)
+            tok_lp = log_probs.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+            greedy_match = bool(torch.equal(cont_logits.argmax(dim=-1), tgt))
+            results[orig_idx] = (float(tok_lp.sum().item()), len(tgt_ids), greedy_match)
+
+        pos += len(batch_indices)
+        if pbar:
+            pbar.update(len(batch_indices))
+
+    if pbar:
+        pbar.close()
+
+    return results  # type: ignore[return-value]
 
 
 def _preprocess_hellaswag(text: str) -> str:
@@ -116,34 +204,38 @@ def _preprocess_hellaswag(text: str) -> str:
     return text.strip()
 
 
-def eval_hellaswag(model, tokenizer, device, dtype, limit: Optional[int] = None) -> Dict:
+def eval_hellaswag(model, tokenizer, device, dtype, limit: Optional[int] = None, batch_tokens: int = 16384) -> Dict:
     ds = load_dataset("Rowan/hellaswag", split="validation", token=False)
     if limit:
         ds = ds.select(range(min(limit, len(ds))))
 
-    correct = 0
-    correct_norm = 0
-    total = 0
-
-    for row in tqdm(ds, desc="HellaSwag", leave=False):
+    pairs: List[Tuple[str, str]] = []
+    meta: List[Tuple[int, List[int]]] = []
+    for row in ds:
         label = int(row["label"])
         ctx = _preprocess_hellaswag(row["activity_label"] + ": " + row["ctx_a"] + " " + row["ctx_b"].capitalize())
-        endings = [_preprocess_hellaswag(e) for e in row["endings"]]
+        endings = [" " + _preprocess_hellaswag(e) for e in row["endings"]]
+        byte_lens = [max(len(e.encode("utf-8")), 1) for e in endings]
+        for cont in endings:
+            pairs.append((ctx, cont))
+        meta.append((label, byte_lens))
 
-        raw_scores = []
-        norm_scores = []
-        for end in endings:
-            cont = " " + end
-            lp, _, _ = score_continuation(model, tokenizer, ctx, cont, device, dtype)
-            raw_scores.append(lp)
-            norm_scores.append(lp / max(len(cont.encode("utf-8")), 1))
+    scored = score_continuations_batched(model, tokenizer, pairs, device, dtype, max_batch_tokens=batch_tokens, desc="HellaSwag")
 
+    correct = 0
+    correct_norm = 0
+    offset = 0
+    for label, byte_lens in meta:
+        k = len(byte_lens)
+        raw_scores = [scored[offset + j][0] for j in range(k)]
+        norm_scores = [raw_scores[j] / byte_lens[j] for j in range(k)]
+        offset += k
         if int(np.argmax(raw_scores)) == label:
             correct += 1
         if int(np.argmax(norm_scores)) == label:
             correct_norm += 1
-        total += 1
 
+    total = len(meta)
     return {
         "n": total,
         "acc": correct / max(total, 1),
@@ -152,37 +244,42 @@ def eval_hellaswag(model, tokenizer, device, dtype, limit: Optional[int] = None)
     }
 
 
-def eval_arc_easy(model, tokenizer, device, dtype, limit: Optional[int] = None) -> Dict:
+def eval_arc_easy(model, tokenizer, device, dtype, limit: Optional[int] = None, batch_tokens: int = 16384) -> Dict:
     ds = load_dataset("allenai/ai2_arc", "ARC-Easy", split="test", token=False)
     if limit:
         ds = ds.select(range(min(limit, len(ds))))
 
-    correct = 0
-    correct_norm = 0
-    total = 0
-
-    for row in tqdm(ds, desc="ARC-Easy", leave=False):
+    pairs: List[Tuple[str, str]] = []
+    meta: List[Tuple[int, List[int]]] = []
+    for row in ds:
         labels = row["choices"]["label"]
         texts = row["choices"]["text"]
         if row["answerKey"] not in labels:
             continue
         gold = labels.index(row["answerKey"])
         ctx = f"Question: {row['question']}\nAnswer:"
+        choices = [" " + c for c in texts]
+        byte_lens = [max(len(c.encode("utf-8")), 1) for c in choices]
+        for cont in choices:
+            pairs.append((ctx, cont))
+        meta.append((gold, byte_lens))
 
-        raw_scores = []
-        norm_scores = []
-        for choice in texts:
-            cont = " " + choice
-            lp, _, _ = score_continuation(model, tokenizer, ctx, cont, device, dtype)
-            raw_scores.append(lp)
-            norm_scores.append(lp / max(len(cont.encode("utf-8")), 1))
+    scored = score_continuations_batched(model, tokenizer, pairs, device, dtype, max_batch_tokens=batch_tokens, desc="ARC-Easy")
 
+    correct = 0
+    correct_norm = 0
+    offset = 0
+    for gold, byte_lens in meta:
+        k = len(byte_lens)
+        raw_scores = [scored[offset + j][0] for j in range(k)]
+        norm_scores = [raw_scores[j] / byte_lens[j] for j in range(k)]
+        offset += k
         if int(np.argmax(raw_scores)) == gold:
             correct += 1
         if int(np.argmax(norm_scores)) == gold:
             correct_norm += 1
-        total += 1
 
+    total = len(meta)
     return {
         "n": total,
         "acc": correct / max(total, 1),
@@ -191,33 +288,38 @@ def eval_arc_easy(model, tokenizer, device, dtype, limit: Optional[int] = None) 
     }
 
 
-def eval_piqa(model, tokenizer, device, dtype, limit: Optional[int] = None) -> Dict:
+def eval_piqa(model, tokenizer, device, dtype, limit: Optional[int] = None, batch_tokens: int = 16384) -> Dict:
     ds = load_dataset("baber/piqa", split="validation", token=False)
     if limit:
         ds = ds.select(range(min(limit, len(ds))))
 
-    correct = 0
-    correct_norm = 0
-    total = 0
-
-    for row in tqdm(ds, desc="PIQA", leave=False):
+    pairs: List[Tuple[str, str]] = []
+    meta: List[Tuple[int, List[int]]] = []
+    for row in ds:
         gold = int(row["label"])
         ctx = f"Question: {row['goal']}\nAnswer:"
         choices = [" " + row["sol1"], " " + row["sol2"]]
-
-        raw_scores = []
-        norm_scores = []
+        byte_lens = [max(len(c.encode("utf-8")), 1) for c in choices]
         for cont in choices:
-            lp, _, _ = score_continuation(model, tokenizer, ctx, cont, device, dtype)
-            raw_scores.append(lp)
-            norm_scores.append(lp / max(len(cont.encode("utf-8")), 1))
+            pairs.append((ctx, cont))
+        meta.append((gold, byte_lens))
 
+    scored = score_continuations_batched(model, tokenizer, pairs, device, dtype, max_batch_tokens=batch_tokens, desc="PIQA")
+
+    correct = 0
+    correct_norm = 0
+    offset = 0
+    for gold, byte_lens in meta:
+        k = len(byte_lens)
+        raw_scores = [scored[offset + j][0] for j in range(k)]
+        norm_scores = [raw_scores[j] / byte_lens[j] for j in range(k)]
+        offset += k
         if int(np.argmax(raw_scores)) == gold:
             correct += 1
         if int(np.argmax(norm_scores)) == gold:
             correct_norm += 1
-        total += 1
 
+    total = len(meta)
     return {
         "n": total,
         "acc": correct / max(total, 1),
@@ -226,28 +328,34 @@ def eval_piqa(model, tokenizer, device, dtype, limit: Optional[int] = None) -> D
     }
 
 
-def eval_lambada(model, tokenizer, device, dtype, limit: Optional[int] = None) -> Dict:
+def eval_lambada(model, tokenizer, device, dtype, limit: Optional[int] = None, batch_tokens: int = 16384) -> Dict:
     ds = load_dataset("EleutherAI/lambada_openai", "en", split="test", token=False)
     if limit:
         ds = ds.select(range(min(limit, len(ds))))
 
-    total_nll = 0.0
-    total_target_bytes = 0
-    exact_matches = 0
-    total = 0
-
-    for row in tqdm(ds, desc="LAMBADA", leave=False):
+    pairs: List[Tuple[str, str]] = []
+    byte_lens: List[int] = []
+    for row in ds:
         text = row["text"].strip()
         parts = text.rsplit(" ", 1)
         if len(parts) != 2:
             continue
         ctx, target_word = parts
         cont = " " + target_word
-        lp, n_toks, match = score_continuation(model, tokenizer, ctx, cont, device, dtype)
+        pairs.append((ctx, cont))
+        byte_lens.append(len(cont.encode("utf-8")))
+
+    scored = score_continuations_batched(model, tokenizer, pairs, device, dtype, max_batch_tokens=batch_tokens, desc="LAMBADA")
+
+    total_nll = 0.0
+    total_target_bytes = 0
+    exact_matches = 0
+    total = 0
+    for (lp, n_toks, match), n_bytes in zip(scored, byte_lens):
         if n_toks == 0:
             continue
         total_nll += -lp
-        total_target_bytes += len(cont.encode("utf-8"))
+        total_target_bytes += n_bytes
         if match:
             exact_matches += 1
         total += 1
@@ -303,15 +411,16 @@ def eval_heldout_val(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Smooth evaluation suite for EmsyAI (Val PPL/BPB + HellaSwag + ARC-Easy + PIQA + LAMBADA)"
+        description="Batched evaluation suite for EmsyAI (Val PPL/BPB + HellaSwag + ARC-Easy + PIQA + LAMBADA)"
     )
     parser.add_argument("--checkpoint", type=str, required=True, help="Model checkpoint path (.pt)")
     parser.add_argument("--lora", type=str, default=None, help="Optional LoRA checkpoint")
     parser.add_argument("--tokenizer", type=str, default=os.path.join("dataset", "tokenizer_v5.json"))
-    parser.add_argument("--version", type=str, default="v5", choices=["v2", "v3", "v4", "v5"])
+    parser.add_argument("--version", type=str, default="v5", choices=list(MODEL_CONFIGS.keys()))
     parser.add_argument("--val-bin", type=str, default=os.path.join("dataset", "v5_shards", "val.bin"))
     parser.add_argument("--tasks", type=str, default="val,hellaswag,arc_easy,piqa,lambada")
     parser.add_argument("--limit", type=int, default=500, help="Max examples per zero-shot task (0 = full split)")
+    parser.add_argument("--batch-tokens", type=int, default=16384, help="Max tokens per batched forward pass")
     parser.add_argument("--val-seq-len", type=int, default=2048)
     parser.add_argument("--val-batches", type=int, default=60)
     parser.add_argument("--out-json", type=str, default=None, help="Optional path to save JSON report")
@@ -320,6 +429,10 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
     limit = args.limit if args.limit and args.limit > 0 else None
+
+    if device == "cuda" and torch.cuda.get_device_capability()[0] >= 8:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     print(f"Loading {args.version.upper()} from {args.checkpoint} on {device} ({dtype})...")
     model, tokenizer, cfg = load_eval_model(args.checkpoint, args.tokenizer, args.version, device, args.lora)
@@ -346,18 +459,18 @@ def main():
                 seq_len=min(args.val_seq_len, cfg.max_seq_len),
                 batch_size=2,
                 max_batches=args.val_batches,
-                doc_aware=(args.version == "v5"),
+                doc_aware=(args.version in ("v5", "v5_compact")),
                 device=device,
                 dtype=dtype,
             )
         elif task == "hellaswag":
-            res = eval_hellaswag(model, tokenizer, device, dtype, limit=limit)
+            res = eval_hellaswag(model, tokenizer, device, dtype, limit=limit, batch_tokens=args.batch_tokens)
         elif task == "arc_easy":
-            res = eval_arc_easy(model, tokenizer, device, dtype, limit=limit)
+            res = eval_arc_easy(model, tokenizer, device, dtype, limit=limit, batch_tokens=args.batch_tokens)
         elif task == "piqa":
-            res = eval_piqa(model, tokenizer, device, dtype, limit=limit)
+            res = eval_piqa(model, tokenizer, device, dtype, limit=limit, batch_tokens=args.batch_tokens)
         elif task == "lambada":
-            res = eval_lambada(model, tokenizer, device, dtype, limit=limit)
+            res = eval_lambada(model, tokenizer, device, dtype, limit=limit, batch_tokens=args.batch_tokens)
         else:
             print(f"Unknown task {task!r}, skipping.")
             continue

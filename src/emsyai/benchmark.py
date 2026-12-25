@@ -60,7 +60,7 @@ def run_benchmark():
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", type=str, default="checkpoints_v4/model_step_15000.pt")
     parser.add_argument("--tokenizer", type=str, default="dataset/tokenizer_v5.json")
-    parser.add_argument("--version", type=str, default="v4", choices=["v2", "v3", "v4", "v5"])
+    parser.add_argument("--version", type=str, default="v5", choices=["v2", "v3", "v4", "v5", "v5_compact"])
     args = parser.parse_args()
     
     device = "cuda" if torch.cuda.is_available() else "cpu"

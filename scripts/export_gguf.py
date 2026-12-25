@@ -6,27 +6,21 @@ import numpy as np
 import torch
 from gguf import GGUFWriter
 
-from emsyai.config import ModelConfig, V2_CONFIG, V3_CONFIG, V4_CONFIG, V5_CONFIG
+from emsyai.config import MODEL_CONFIGS, ModelConfig
 from emsyai.tokenizer import BPETokenizer
-
-VERSION_CONFIGS: Dict[str, ModelConfig] = {
-    "v2": V2_CONFIG,
-    "v3": V3_CONFIG,
-    "v4": V4_CONFIG,
-    "v5": V5_CONFIG,
-}
 
 VERSION_NAMES: Dict[str, str] = {
     "v2": "EmsyAI-v2",
     "v3": "EmsyAI-v3-Titan",
     "v4": "EmsyAI-v4",
     "v5": "EmsyAI-v5",
+    "v5_compact": "EmsyAI-v5-Compact",
 }
 
 
 def permute_interleaved_to_neox_linear(weight: torch.Tensor, n_heads: int) -> torch.Tensor:
     """
-    Convert a Q/K projection matrix (n_heads * head_dim, dim) from Llama-original
+    Convert a Q/K projection matrix `(n_heads * head_dim, dim)` from Llama-original
     interleaved RoPE layout `(0, 1, 2, 3, ...)` to NEOX/Qwen3 half-split RoPE layout
     `(0, 2, 4, ..., 1, 3, 5, ...)` per head.
     """
@@ -41,10 +35,7 @@ def permute_interleaved_to_neox_linear(weight: torch.Tensor, n_heads: int) -> to
 
 
 def permute_interleaved_to_neox_norm(weight: torch.Tensor) -> torch.Tensor:
-    """
-    Convert a per-head RMSNorm scale vector (head_dim,) from interleaved RoPE layout
-    to NEOX/Qwen3 half-split RoPE layout.
-    """
+    """Convert a per-head RMSNorm scale vector `(head_dim,)` from interleaved to NEOX layout."""
     head_dim = weight.shape[0]
     return weight.view(head_dim // 2, 2).transpose(0, 1).contiguous().view(head_dim)
 
@@ -55,18 +46,19 @@ def load_and_merge(
     lora_rank: int = 8,
     lora_alpha: float = 16.0,
 ) -> Dict[str, torch.Tensor]:
-    device = "cpu"
-    base_state = torch.load(base_ckpt, map_location=device, weights_only=False)
+    base_state = torch.load(base_ckpt, map_location="cpu", weights_only=False)
     if "model_state_dict" in base_state:
         base_state = base_state["model_state_dict"]
 
-    merged_state = {k: v.clone() for k, v in base_state.items()}
+    # Strip any accidental `_orig_mod.` prefix from torch.compile checkpoints
+    merged_state = {k.replace("_orig_mod.", ""): v.clone() for k, v in base_state.items()}
     print(f"Loaded base model ({len(merged_state)} tensors) from {base_ckpt}")
 
     if lora_ckpt:
-        lora_state = torch.load(lora_ckpt, map_location=device, weights_only=False)
+        lora_state = torch.load(lora_ckpt, map_location="cpu", weights_only=False)
         if "model_state_dict" in lora_state:
             lora_state = lora_state["model_state_dict"]
+        lora_state = {k.replace("_orig_mod.", ""): v for k, v in lora_state.items()}
         print(f"Merging LoRA weights ({len(lora_state)} tensors) from {lora_ckpt}")
 
         scaling = lora_alpha / lora_rank
@@ -100,14 +92,14 @@ def export_to_gguf(
     outtype: str = "f32",
     model_name: Optional[str] = None,
 ):
-    if version not in VERSION_CONFIGS:
-        raise ValueError(f"Unsupported version {version!r}. Choose from {list(VERSION_CONFIGS.keys())}.")
+    if version not in MODEL_CONFIGS:
+        raise ValueError(f"Unsupported version {version!r}. Choose from {list(MODEL_CONFIGS.keys())}.")
 
-    cfg = VERSION_CONFIGS[version]
+    cfg: ModelConfig = MODEL_CONFIGS[version]
     head_dim = cfg.dim // cfg.n_heads
+    q_dim = cfg.n_heads * head_dim
+    kv_dim = cfg.n_kv_heads * head_dim
 
-    # V5 uses per-head QK-Norm -> export as `qwen3` (which supports blk.*.attn_q_norm / attn_k_norm).
-    # V2/V3/V4 do not have QK-Norm -> export as `llama`.
     arch = "qwen3" if cfg.qk_norm else "llama"
     use_neox_rope = arch == "qwen3"
 
@@ -117,7 +109,7 @@ def export_to_gguf(
     )
     writer = GGUFWriter(out_file, arch)
 
-    writer.add_name(model_name or VERSION_NAMES[version])
+    writer.add_name(model_name or VERSION_NAMES.get(version, f"EmsyAI-{version}"))
     writer.add_context_length(cfg.max_seq_len)
     writer.add_embedding_length(cfg.dim)
     writer.add_block_count(cfg.n_layers)
@@ -130,7 +122,6 @@ def export_to_gguf(
     writer.add_value_length(head_dim)
     writer.add_layer_norm_rms_eps(float(cfg.rms_norm_eps))
 
-    # Load tokenizer and export exact byte-level BPE (gpt2 model + ordered merges + pre-tokenizer)
     tok = BPETokenizer()
     tok.load(tokenizer_path)
 
@@ -161,6 +152,24 @@ def export_to_gguf(
         f"merges={len(merges):,}, bos={tok.bos_token_id}, eos={tok.eos_token_id}, "
         f"pad={tok.pad_token_id}, unk={tok.unk_token_id}"
     )
+
+    # Expand fused projections (`wqkv` -> q/k/v, `w13` -> gate/up) into standard GGUF tensors
+    expanded_state: Dict[str, torch.Tensor] = {}
+    for key, tensor in merged_state.items():
+        clean_key = key.replace("_orig_mod.", "")
+        if clean_key.endswith(".attention.wqkv.weight") or clean_key.endswith(".attention.wqkv.linear.weight"):
+            prefix = clean_key.split(".attention.wqkv.")[0]
+            q_w, k_w, v_w = tensor.split((q_dim, kv_dim, kv_dim), dim=0)
+            expanded_state[f"{prefix}.attention.wq.weight"] = q_w
+            expanded_state[f"{prefix}.attention.wk.weight"] = k_w
+            expanded_state[f"{prefix}.attention.wv.weight"] = v_w
+        elif clean_key.endswith(".feed_forward.w13.weight") or clean_key.endswith(".feed_forward.w13.linear.weight"):
+            prefix = clean_key.split(".feed_forward.w13.")[0]
+            w1_w, w3_w = tensor.chunk(2, dim=0)
+            expanded_state[f"{prefix}.feed_forward.w1.weight"] = w1_w
+            expanded_state[f"{prefix}.feed_forward.w3.weight"] = w3_w
+        else:
+            expanded_state[clean_key] = tensor
 
     tensor_map = {
         "tok_embeddings.weight": "token_embd.weight",
@@ -196,7 +205,7 @@ def export_to_gguf(
     written_tensors = set()
 
     print("Converting and writing tensors...")
-    for key, tensor in merged_state.items():
+    for key, tensor in expanded_state.items():
         if key not in tensor_map:
             if not key.endswith("lora_A.weight") and not key.endswith("lora_B.weight") and "scaling" not in key:
                 print(f"Warning: Skipping unmapped tensor {key}")
@@ -205,9 +214,6 @@ def export_to_gguf(
         gguf_name = tensor_map[key]
         t = tensor.detach().cpu().to(torch.float32)
 
-        # Qwen3 in llama.cpp uses NEOX (half-split) RoPE while EmsyAI uses interleaved pairs.
-        # Permute per-head Q/K projections and per-head Q/K RMSNorm weights so attention scores
-        # match PyTorch bit-for-bit.
         if use_neox_rope:
             if gguf_name.endswith(".attn_q.weight"):
                 t = permute_interleaved_to_neox_linear(t, cfg.n_heads)
@@ -216,7 +222,6 @@ def export_to_gguf(
             elif gguf_name.endswith(".attn_q_norm.weight") or gguf_name.endswith(".attn_k_norm.weight"):
                 t = permute_interleaved_to_neox_norm(t)
 
-        # Keep 1D norm vectors in float32 (llama.cpp standard for RMSNorm stability)
         if t.ndim == 1:
             data = t.numpy().astype(np.float32)
         else:
@@ -240,14 +245,14 @@ def export_to_gguf(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Export EmsyAI V2/V3/V4/V5 checkpoints to faithful GGUF")
+    parser = argparse.ArgumentParser(description="Export EmsyAI V2/V3/V4/V5/V5-Compact checkpoints to faithful GGUF")
     parser.add_argument("--base", type=str, required=True, help="Path to base PyTorch checkpoint (.pt)")
     parser.add_argument("--lora", type=str, default=None, help="Optional LoRA checkpoint (.pt) to merge")
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lora-alpha", type=float, default=16.0)
     parser.add_argument("--tokenizer", type=str, default="dataset/tokenizer_v5.json")
     parser.add_argument("--out", type=str, default="emsyai-v5-f16.gguf")
-    parser.add_argument("--version", type=str, default="v5", choices=["v2", "v3", "v4", "v5"])
+    parser.add_argument("--version", type=str, default="v5", choices=list(MODEL_CONFIGS.keys()))
     parser.add_argument("--outtype", type=str, default="f16", choices=["f16", "f32"])
     parser.add_argument("--name", type=str, default=None, help="Optional GGUF model name metadata")
     args = parser.parse_args()

@@ -8,11 +8,14 @@ import torch
 import torch.nn.functional as F
 from gguf import GGUFReader
 
-from emsyai.config import V5_CONFIG
+from emsyai.config import V5_COMPACT_CONFIG, V5_CONFIG
 from emsyai.model.embedding import apply_rotary_emb, precompute_freqs_cis
 from emsyai.model.generate import init_kv_cache
 from emsyai.model.normalization import RMSNorm
-from emsyai.model.packing import build_document_packing_tensors
+from emsyai.model.packing import (
+    build_document_packing_tensors,
+    chunked_lm_head_cross_entropy_backward,
+)
 from emsyai.model.transformer import EmsyAIModel
 from emsyai.tokenizer import BPETokenizer
 
@@ -94,6 +97,12 @@ def verify_kv_cache():
             f"[OK] KV Cache exact match (qk_norm={qk_norm}): "
             f"prefill_max_diff={max_prefill_diff:.2e}, decode_max_diff={max_decode_diff:.2e}"
         )
+
+    # Also verify casting model to bfloat16 preserves complex64 freqs_cis (never discards sin)
+    model_bf = model.bfloat16()
+    assert model_bf.freqs_cis.is_complex() and model_bf.freqs_cis.dtype == torch.complex64, (
+        f"model.bfloat16() corrupted freqs_cis dtype to {model_bf.freqs_cis.dtype}!"
+    )
 
 
 def verify_causal_mask():
@@ -327,6 +336,188 @@ def verify_overfit():
     print(f"[OK] Overfit sanity test passed (final_loss={final_loss:.4f}).")
 
 
+def verify_chunked_ce_gradient_equivalence():
+    print("\n--- 8. Verifying Chunked LM-Head Cross-Entropy Exact Gradient Equivalence ---")
+    torch.manual_seed(5)
+    cfg = dict(
+        vocab_size=256,
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        hidden_dim=128,
+        max_seq_len=64,
+        rope_theta=500000.0,
+        dropout=0.0,
+        qk_norm=True,
+    )
+    m_ref = EmsyAIModel(**cfg)
+    m_chk = EmsyAIModel(**cfg)
+    m_chk.load_state_dict(m_ref.state_dict())
+
+    x = torch.randint(3, 256, (2, 24))
+    x[0, 10] = 2
+    x[1, 17] = 2
+    y = torch.randint(3, 256, (2, 24))
+
+    mask, pos_ids, tgt = build_document_packing_tensors(x, y, eos_id=2, dtype=torch.float32, doc_aware=True)
+
+    # Reference standard forward + cross_entropy + backward
+    logits_ref, _ = m_ref(x, attention_mask=mask, position_ids=pos_ids)
+    loss_ref = F.cross_entropy(logits_ref.view(-1, 256), tgt.view(-1), ignore_index=-100) / 4.0
+    loss_ref.backward()
+
+    # Chunked forward_hidden + chunked_lm_head_cross_entropy_backward (chunk_size=7, non-divisible!)
+    h_chk, _ = m_chk.forward_hidden(x, attention_mask=mask, position_ids=pos_ids)
+    loss_chk = chunked_lm_head_cross_entropy_backward(
+        h_chk, m_chk.output, tgt, chunk_size=7, loss_scale_div=4
+    )
+
+    loss_diff = abs(loss_ref.item() - loss_chk.item())
+    assert loss_diff < 1e-6, f"Chunked CE loss mismatch: {loss_diff}"
+
+    max_grad_diff = 0.0
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_chk.named_parameters()):
+        assert n1 == n2
+        assert p1.grad is not None and p2.grad is not None, f"Missing grad on {n1}"
+        diff = (p1.grad - p2.grad).abs().max().item()
+        max_grad_diff = max(max_grad_diff, diff)
+
+    assert max_grad_diff < 1e-5, f"Chunked CE gradient mismatch (including tied embeddings): {max_grad_diff}"
+    print(f"[OK] Chunked CE exact loss & grad match (loss_diff={loss_diff:.2e}, max_grad_diff={max_grad_diff:.2e}).")
+
+
+def verify_batched_eval_equivalence():
+    print("\n--- 9. Verifying Batched Causal Evaluation Equivalence (eval_v5.py) ---")
+    from scripts.eval_v5 import score_continuations_batched
+
+    tok_path = os.path.join("dataset", "tokenizer_v5.json")
+    tokenizer = BPETokenizer()
+    tokenizer.load(tok_path)
+
+    torch.manual_seed(6)
+    model = EmsyAIModel(
+        vocab_size=tokenizer.vocab_size,
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        hidden_dim=128,
+        max_seq_len=128,
+        rope_theta=500000.0,
+        dropout=0.0,
+        qk_norm=True,
+    )
+    model.eval()
+
+    pairs = [
+        ("Question: What is the capital of France?\nAnswer:", " Paris"),
+        ("Question: What is the capital of France?\nAnswer:", " A very long wrong explanation about geography."),
+        ("def add(a, b):\n    return", " a + b"),
+        ("Short:", " x"),
+        ("The quick brown fox jumps over the lazy", " dog in the bright sunlight."),
+    ]
+
+    batched = score_continuations_batched(model, tokenizer, pairs, device="cpu", dtype=torch.float32, max_batch_size=8)
+    singles = [
+        score_continuations_batched(model, tokenizer, [p], device="cpu", dtype=torch.float32, max_batch_size=1)[0]
+        for p in pairs
+    ]
+
+    max_lp_diff = 0.0
+    for (lp_b, nt_b, m_b), (lp_s, nt_s, m_s) in zip(batched, singles):
+        assert nt_b == nt_s, f"Token count mismatch: {nt_b} vs {nt_s}"
+        assert m_b == m_s, f"Greedy match mismatch: {m_b} vs {m_s}"
+        max_lp_diff = max(max_lp_diff, abs(lp_b - lp_s))
+
+    assert max_lp_diff < 1e-4, f"Batched eval log-prob mismatch: {max_lp_diff}"
+    print(f"[OK] Batched eval exact match vs batch_size=1 (max_logprob_diff={max_lp_diff:.2e}).")
+
+
+def verify_fused_projections_and_compact_gguf():
+    print("\n--- 10. Verifying Fused QKV/SwiGLU Equivalence & V5-Compact GGUF Export ---")
+    from scripts.export_gguf import export_to_gguf
+
+    torch.manual_seed(7)
+    base_kwargs = dict(
+        vocab_size=256,
+        dim=64,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        hidden_dim=128,
+        max_seq_len=64,
+        rope_theta=500000.0,
+        dropout=0.0,
+        rms_norm_eps=1e-6,
+        qk_norm=True,
+    )
+    m_unfused = EmsyAIModel(**base_kwargs, fused_projections=False).eval()
+    m_fused = EmsyAIModel(**base_kwargs, fused_projections=True).eval()
+
+    with torch.no_grad():
+        m_fused.tok_embeddings.weight.copy_(m_unfused.tok_embeddings.weight)
+        m_fused.norm.weight.copy_(m_unfused.norm.weight)
+        for lf, lu in zip(m_fused.layers, m_unfused.layers):
+            lf.attention_norm.weight.copy_(lu.attention_norm.weight)
+            lf.ffn_norm.weight.copy_(lu.ffn_norm.weight)
+            lf.attention.wqkv.weight.copy_(torch.cat([lu.attention.wq.weight, lu.attention.wk.weight, lu.attention.wv.weight], dim=0))
+            lf.attention.wo.weight.copy_(lu.attention.wo.weight)
+            lf.attention.q_norm.weight.copy_(lu.attention.q_norm.weight)
+            lf.attention.k_norm.weight.copy_(lu.attention.k_norm.weight)
+            lf.feed_forward.w13.weight.copy_(torch.cat([lu.feed_forward.w1.weight, lu.feed_forward.w3.weight], dim=0))
+            lf.feed_forward.w2.weight.copy_(lu.feed_forward.w2.weight)
+
+        x = torch.randint(3, 256, (2, 16))
+        y_u, _ = m_unfused(x)
+        y_f, _ = m_fused(x)
+        diff = (y_u - y_f).abs().max().item()
+        assert diff < 1e-5, f"Fused vs unfused forward mismatch: {diff}"
+
+    # Verify V5-Compact GGUF export splits fused wqkv/w13 cleanly across all 18 layers
+    tok_path = os.path.join("dataset", "tokenizer_v5.json")
+    compact = EmsyAIModel(**V5_COMPACT_CONFIG.__dict__)
+    n_compact = sum(p.numel() for p in compact.parameters())
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_gguf = os.path.join(tmpdir, "test_v5_compact.gguf")
+        export_to_gguf(compact.state_dict(), tok_path, out_gguf, version="v5_compact", outtype="f16")
+        reader = GGUFReader(out_gguf)
+        tnames = {t.name for t in reader.tensors}
+        assert "blk.0.attn_q.weight" in tnames and "blk.17.attn_v.weight" in tnames
+        assert "blk.0.ffn_gate.weight" in tnames and "blk.17.ffn_up.weight" in tnames
+        assert "blk.17.attn_q_norm.weight" in tnames and "blk.17.attn_k_norm.weight" in tnames
+        assert len(tnames) == 3 + 18 * 11, f"Unexpected tensor count: {len(tnames)}"
+        import gc
+        if hasattr(reader, "data") and hasattr(reader.data, "_mmap") and reader.data._mmap is not None:
+            reader.data._mmap.close()
+        del reader
+        gc.collect()
+
+    print(f"[OK] Fused QKV/SwiGLU exact match (diff={diff:.2e}) & V5-Compact ({n_compact/1e6:.1f}M) GGUF split verified ({len(tnames)} tensors).")
+
+
+def verify_wsd_schedule():
+    print("\n--- 11. Verifying WSD & Cosine LR Schedules ---")
+    from emsyai.training.train_v5 import get_lr
+
+    # WSD full: warmup 0..99, stable 100..849, decay 850..999
+    assert abs(get_lr(0, 1000, 100, 6e-4, 1e-5, "wsd", "full", 150) - 6e-6) < 1e-9
+    assert abs(get_lr(99, 1000, 100, 6e-4, 1e-5, "wsd", "full", 150) - 6e-4) < 1e-9
+    assert abs(get_lr(500, 1000, 100, 6e-4, 1e-5, "wsd", "full", 150) - 6e-4) < 1e-9
+    assert abs(get_lr(850, 1000, 100, 6e-4, 1e-5, "wsd", "full", 150) - 6e-4) < 1e-9
+    lr_mid = get_lr(925, 1000, 100, 6e-4, 1e-5, "wsd", "full", 150)
+    assert 1e-5 < lr_mid < 6e-4
+    assert abs(get_lr(1000, 1000, 100, 6e-4, 1e-5, "wsd", "full", 150) - 1e-5) < 1e-9
+
+    # WSD stable holds peak indefinitely
+    assert abs(get_lr(50000, 1000, 100, 6e-4, 1e-5, "wsd", "stable", 150) - 6e-4) < 1e-9
+
+    # WSD decay cooldown from phase_start_step=1000 to max_steps=1200
+    assert abs(get_lr(1000, 1200, 100, 6e-4, 1e-5, "wsd", "decay", 200, phase_start_step=1000) - 6e-4) < 1e-9
+    assert abs(get_lr(1200, 1200, 100, 6e-4, 1e-5, "wsd", "decay", 200, phase_start_step=1000) - 1e-5) < 1e-9
+    print("[OK] WSD (full/stable/decay) and Cosine LR schedules verified.")
+
+
 if __name__ == "__main__":
     verify_tokenizer_roundtrip()
     verify_kv_cache()
@@ -335,4 +526,8 @@ if __name__ == "__main__":
     verify_neox_rope_equivalence()
     verify_gguf_v5_export()
     verify_overfit()
+    verify_chunked_ce_gradient_equivalence()
+    verify_batched_eval_equivalence()
+    verify_fused_projections_and_compact_gguf()
+    verify_wsd_schedule()
     print("\nALL VERIFICATION CHECKS PASSED.")
